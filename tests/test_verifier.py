@@ -264,7 +264,7 @@ def test_unified_canvas_draws_bar_and_game_capture_window(qapp):
     try:
         win.show()
         win.player._is_running = True
-        win.player.get_phase = lambda: 0.25
+        win.player.get_clock_phase = lambda: 0.25
         img = win.canvas.grab().toImage()
         y = int(img.height() * 0.55)
         xs = np.arange(img.width(), dtype=np.float64)

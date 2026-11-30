@@ -79,10 +79,20 @@ def detect_beep_onsets(
     if peak <= 1e-12:
         return np.array([], dtype=np.float64)
 
+    min_dist = max(1, int(min_interval_s * sample_rate))
+    all_peaks, _ = find_peaks(env, distance=min_dist)
+    if all_peaks.size >= 3:
+        # Use median of top candidate peaks so a single loud click cannot mask real beeps
+        top_k = min(all_peaks.size, 5)
+        top_vals = np.sort(env[all_peaks])[-top_k:]
+        ref_peak = float(np.median(top_vals))
+    else:
+        ref_peak = peak
+
     coarse, _ = find_peaks(
         env,
-        height=threshold_ratio * peak,
-        distance=max(1, int(min_interval_s * sample_rate)),
+        height=threshold_ratio * ref_peak,
+        distance=min_dist,
     )
 
     abs_corr = np.abs(corr)
@@ -112,7 +122,19 @@ def fit_audio_clock(beep_times: np.ndarray) -> Tuple[float, float, float]:
     nominal = float(np.median(np.diff(a)))
     idx = np.round((a - a[0]) / nominal)
     slope, intercept = np.polyfit(idx, a, 1)
-    rms = float(np.sqrt(np.mean((a - (intercept + slope * idx)) ** 2)))
+    residuals = a - (intercept + slope * idx)
+    # Reject single/few outlier detections (e.g., spurious click or echo) when enough beeps remain
+    if a.size >= 4:
+        abs_res = np.abs(residuals)
+        mad = float(np.median(abs_res))
+        thresh = max(0.015, 5.0 * mad)
+        inliers = abs_res <= thresh
+        if np.count_nonzero(inliers) >= 3 and not np.all(inliers):
+            a_in = a[inliers]
+            idx_in = np.round((a_in - a_in[0]) / nominal)
+            slope, intercept = np.polyfit(idx_in, a_in, 1)
+            residuals = a_in - (intercept + slope * idx_in)
+    rms = float(np.sqrt(np.mean(residuals ** 2)))
     return float(slope), float(intercept), rms
 
 

@@ -260,23 +260,6 @@ class _D3D11Presenter:
         )
         self._present_fn(self.swapchain, 0, 0)
 
-    def present_qimage(self, img: QImage) -> None:
-        """Present a QImage without intermediate Python bytes copies."""
-        if not self.is_valid:
-            return
-        mv = img.constBits()
-        buf = (ctypes.c_char * len(mv)).from_buffer(mv)
-        self._update_subresource_fn(
-            self.context,
-            self.backbuf,
-            0,
-            None,
-            ctypes.byref(buf),
-            img.bytesPerLine(),
-            0,
-        )
-        self._present_fn(self.swapchain, 0, 0)
-
     def release(self) -> None:
         self._com_release(self.backbuf)
         self._com_release(self.context)

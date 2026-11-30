@@ -74,15 +74,18 @@ class ObsClient:
 
     @property
     def is_connected(self) -> bool:
-        """Check if client is currently connected to OBS."""
+        """Return cached connection state without blocking on a synchronous RPC."""
+        return self._client is not None
+
+    def check_connection(self) -> bool:
+        """Actively verify the OBS WebSocket connection with a lightweight get_version() RPC."""
         if self._client is None:
             return False
         try:
-            # Lightweight check: get version
             self._client.get_version()
             return True
         except Exception:
-            self._client = None
+            self.disconnect()
             return False
 
     def connect(self) -> bool:
@@ -91,6 +94,7 @@ class ObsClient:
         Returns:
             True if connected successfully, False otherwise.
         """
+        self.disconnect()
         try:
             self._client = obs.ReqClient(
                 host=self.host,
@@ -102,12 +106,23 @@ class ObsClient:
             self._client.get_version()
             return True
         except Exception as e:
-            self._client = None
+            self.disconnect()
             raise ConnectionError(f"Failed to connect to OBS Studio WebSocket: {e}") from e
 
     def disconnect(self) -> None:
-        """Disconnect from OBS."""
-        self._client = None
+        """Disconnect from OBS and close the underlying WebSocket cleanly."""
+        client, self._client = self._client, None
+        if client is not None:
+            try:
+                if hasattr(client, "disconnect"):
+                    client.disconnect()
+                else:
+                    base = getattr(client, "base_client", None)
+                    ws = getattr(base, "ws", None)
+                    if ws is not None and hasattr(ws, "close"):
+                        ws.close()
+            except Exception:
+                pass
 
     def _ensure_connected(self) -> obs.ReqClient:
         """Verify OBS connection and return the active ReqClient instance."""
@@ -121,8 +136,8 @@ class ObsClient:
             return filter_entry.get(dict_key, default)
         return getattr(filter_entry, attr_name, default)
 
-    def _iter_gpu_delay_filters(self, source_name: str) -> Iterator[Tuple[str, int]]:
-        """Yield (filter_name, delay_ms) for each gpu_delay filter attached to source_name."""
+    def _iter_gpu_delay_filters(self, source_name: str) -> Iterator[Tuple[str, int, bool]]:
+        """Yield (filter_name, delay_ms, enabled) for each gpu_delay filter attached to source_name."""
         assert self._client is not None
         filters_res = self._client.get_source_filter_list(source_name)
         filters = getattr(filters_res, "filters", [])
@@ -132,8 +147,13 @@ class ObsClient:
                 continue
             f_name = str(self._extract_filter_field(f, "filterName", "filter_name", ""))
             f_settings = self._extract_filter_field(f, "filterSettings", "filter_settings", {})
+            f_enabled = bool(self._extract_filter_field(f, "filterEnabled", "filter_enabled", True))
             delay_ms = int(f_settings.get("delay_ms", 0)) if isinstance(f_settings, dict) else 0
-            yield f_name, delay_ms
+            yield f_name, delay_ms, f_enabled
+
+    @staticmethod
+    def _is_synctone_filter(f_name: str, filter_name: str = DEFAULT_RENDER_DELAY_FILTER_NAME) -> bool:
+        return f_name == filter_name or "synctone" in f_name.lower()
 
     def get_audio_sources(self) -> List[ObsAudioSource]:
         """Fetch list of audio-capable sources from OBS with their current sync offset."""
@@ -209,9 +229,11 @@ class ObsClient:
             delay_ms = 0
             found_filter_name: Optional[str] = None
             try:
-                first_filter = next(self._iter_gpu_delay_filters(name), None)
-                if first_filter is not None:
-                    found_filter_name, delay_ms = first_filter
+                for f_name, f_delay, f_enabled in self._iter_gpu_delay_filters(name):
+                    if f_enabled:
+                        delay_ms += f_delay
+                    if self._is_synctone_filter(f_name) or found_filter_name is None:
+                        found_filter_name = f_name
             except Exception:
                 pass
 
@@ -227,12 +249,15 @@ class ObsClient:
         return video_sources
 
     def get_render_delay(self, source_name: str) -> int:
-        """Get current render delay (gpu_delay) in milliseconds for a video source."""
+        """Get total enabled render delay (gpu_delay) in milliseconds for a video source."""
         self._ensure_connected()
 
         try:
-            first_filter = next(self._iter_gpu_delay_filters(source_name), None)
-            return first_filter[1] if first_filter is not None else 0
+            return sum(
+                f_delay
+                for _, f_delay, f_enabled in self._iter_gpu_delay_filters(source_name)
+                if f_enabled
+            )
         except Exception as e:
             raise RuntimeError(f"Failed to get render delay for '{source_name}': {e}") from e
 
@@ -242,43 +267,59 @@ class ObsClient:
         delay_ms: float,
         filter_name: str = DEFAULT_RENDER_DELAY_FILTER_NAME,
     ) -> int:
-        """Set or update render delay (gpu_delay) filter on an OBS video source.
+        """Set or update SyncTone's render delay (gpu_delay) filter to reach a target total delay.
+
+        Existing non-SyncTone gpu_delay filters on the source are preserved; SyncTone applies only
+        the remaining delta (clamped to 0..500 ms) on its own dedicated filter.
 
         Args:
             source_name: Name of the video source in OBS.
-            delay_ms: Delay in milliseconds (clamped to 0..500 ms per OBS gpu_delay specification).
-            filter_name: Name of the filter to create or update.
+            delay_ms: Target total render delay in milliseconds.
+            filter_name: Name of the SyncTone filter to create or update.
 
         Returns:
-            The applied delay in milliseconds (clamped integer, 0..500).
+            The resulting total render delay in milliseconds (existing non-SyncTone + SyncTone).
         """
         client = self._ensure_connected()
 
-        # OBS gpu_delay filter supports up to 500ms
-        clamped_ms = max(0, min(MAX_RENDER_DELAY_MS, int(round(delay_ms))))
-
-        existing_filter_name: Optional[str] = None
+        target_total = max(0, int(round(delay_ms)))
+        existing_synctone_filter: Optional[str] = None
+        other_delay_ms = 0
         try:
-            for f_name, _ in self._iter_gpu_delay_filters(source_name):
-                if f_name == filter_name or "synctone" in f_name.lower():
-                    existing_filter_name = f_name
-                    break
-                if existing_filter_name is None:
-                    existing_filter_name = f_name
+            for f_name, f_delay, f_enabled in self._iter_gpu_delay_filters(source_name):
+                if self._is_synctone_filter(f_name, filter_name):
+                    if existing_synctone_filter is None:
+                        existing_synctone_filter = f_name
+                elif f_enabled:
+                    other_delay_ms += f_delay
         except Exception:
             pass
 
-        if existing_filter_name:
+        # OBS gpu_delay filter supports up to 500ms per filter
+        delta_ms = max(0, min(MAX_RENDER_DELAY_MS, target_total - other_delay_ms))
+
+        if delta_ms == 0 and other_delay_ms > 0:
+            # Non-SyncTone filters already cover (or exceed) the target delay; remove SyncTone filter if present
+            if existing_synctone_filter:
+                try:
+                    client.remove_source_filter(source_name, existing_synctone_filter)
+                except Exception as e:
+                    raise RuntimeError(
+                        f"Failed to remove render delay filter on '{source_name}': {e}"
+                    ) from e
+            return other_delay_ms
+
+        if existing_synctone_filter:
             try:
                 client.set_source_filter_settings(
                     source_name,
-                    existing_filter_name,
-                    {"delay_ms": clamped_ms},
+                    existing_synctone_filter,
+                    {"delay_ms": delta_ms},
                     overlay=True,
                 )
                 client.set_source_filter_enabled(
                     source_name,
-                    existing_filter_name,
+                    existing_synctone_filter,
                     True,
                 )
             except Exception as e:
@@ -291,26 +332,26 @@ class ObsClient:
                     source_name,
                     filter_name,
                     "gpu_delay",
-                    {"delay_ms": clamped_ms},
+                    {"delay_ms": delta_ms},
                 )
             except Exception as e:
                 raise RuntimeError(
                     f"Failed to create render delay filter on '{source_name}': {e}"
                 ) from e
 
-        return clamped_ms
+        return other_delay_ms + delta_ms
 
     def remove_render_delay(
         self,
         source_name: str,
         filter_name: str = DEFAULT_RENDER_DELAY_FILTER_NAME,
     ) -> None:
-        """Remove or reset render delay filter on a video source."""
+        """Remove SyncTone's render delay filter on a video source (preserving user filters)."""
         client = self._ensure_connected()
 
         try:
-            for f_name, _ in list(self._iter_gpu_delay_filters(source_name)):
-                if f_name == filter_name or "synctone" in f_name.lower():
+            for f_name, _, _ in list(self._iter_gpu_delay_filters(source_name)):
+                if self._is_synctone_filter(f_name, filter_name):
                     client.remove_source_filter(source_name, f_name)
         except Exception as e:
             raise RuntimeError(f"Failed to remove render delay filter from '{source_name}': {e}") from e
@@ -506,14 +547,21 @@ class ObsClient:
                     )
                     items = getattr(props_res, "property_items", []) or []
                     needle = output_device_name.lower()
+                    best_partial_len = 0
                     for item in items:
                         item_name = str(item.get("itemName", ""))
                         item_val = str(item.get("itemValue", ""))
                         if not item_val or item_val == "default":
                             continue
-                        if needle == item_name.lower() or needle in item_name.lower() or item_name.lower() in needle:
+                        low_name = item_name.lower()
+                        if needle == low_name:
                             matched_device_id = item_val
                             break
+                        if needle in low_name or low_name in needle:
+                            overlap = min(len(needle), len(low_name))
+                            if overlap > best_partial_len:
+                                best_partial_len = overlap
+                                matched_device_id = item_val
                 except Exception:
                     matched_device_id = "default"
 

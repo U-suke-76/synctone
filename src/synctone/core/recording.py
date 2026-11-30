@@ -63,7 +63,10 @@ def decode_recording(path: str, max_seconds: Optional[float] = None) -> DecodedR
                     if max_seconds is not None and frame.time > max_seconds:
                         video_done = True
                         break
-                    gray = frame.to_ndarray(format="gray")
+                    if frame.width > 640:
+                        gray = frame.reformat(width=640, format="gray").to_ndarray()
+                    else:
+                        gray = frame.to_ndarray(format="gray")
                     profiles.append(gray.mean(axis=0, dtype=np.float32))
                     frame_times.append(float(frame.time))
             else:

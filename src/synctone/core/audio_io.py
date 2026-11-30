@@ -217,7 +217,8 @@ class AudioEngine:
                 callback=_cb,
                 finished_callback=finished.set,
             ):
-                finished.wait(timeout=total / self.sample_rate + 5.0)
+                if not finished.wait(timeout=total / self.sample_rate + 5.0):
+                    raise RuntimeError("Audio stream timed out during play_and_record.")
             return buf.flatten()
 
         # Execute synchronized play and record

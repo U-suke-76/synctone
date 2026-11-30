@@ -60,6 +60,7 @@ class SyncAudioPlayer:
         # Lock-free atomic reference fields
         self._current_sample_in_cycle: int = 0
         self._cycle_samples: int = self._calc_cycle_samples()
+        self._pending_cycle_samples: Optional[int] = None
         # Unwrapped cycle position history (perf_counter time, cycles) used by get_clock_phase()
         self._wraps: int = 0
         self._clock_hist: deque = deque(maxlen=48)
@@ -85,12 +86,16 @@ class SyncAudioPlayer:
         """Update tempo (BPM). Smoothly adjusts cycle length without crackles."""
         self.bpm = max(40.0, min(240.0, float(bpm)))
         self._clock_hist.clear()  # the cycle rate changes: restart the clock estimate
-        old_cycle = self._cycle_samples
         new_cycle = self._calc_cycle_samples()
-        if old_cycle > 0:
-            phase_ratio = self._current_sample_in_cycle / old_cycle
-            self._current_sample_in_cycle = int(phase_ratio * new_cycle)
-        self._cycle_samples = new_cycle
+        if self._is_running and not self._use_fallback:
+            # Hand off to the audio callback so only one thread mutates sample counters
+            self._pending_cycle_samples = new_cycle
+        else:
+            old_cycle = self._cycle_samples
+            if old_cycle > 0:
+                phase_ratio = self._current_sample_in_cycle / old_cycle
+                self._current_sample_in_cycle = int(phase_ratio * new_cycle)
+            self._cycle_samples = new_cycle
 
     def set_amplitude(self, amplitude: float) -> None:
         """Update volume level."""
@@ -226,6 +231,16 @@ class SyncAudioPlayer:
 
     def _audio_callback(self, outdata: np.ndarray, frames: int, time_info, status) -> None:
         """Real-time sounddevice output stream callback (strictly lock-free and vectorized)."""
+        pending_cycle = self._pending_cycle_samples
+        if pending_cycle is not None:
+            self._pending_cycle_samples = None
+            old_cycle = self._cycle_samples
+            if old_cycle > 0:
+                phase_ratio = self._current_sample_in_cycle / old_cycle
+                self._current_sample_in_cycle = int(phase_ratio * pending_cycle)
+            self._cycle_samples = pending_cycle
+            self._clock_hist.clear()
+
         cycle = self._cycle_samples
         tone = self._tone_samples
         tone_len = len(tone)
@@ -251,4 +266,18 @@ class SyncAudioPlayer:
 
         self._current_sample_in_cycle = pos
         self._wraps = wraps
-        self._clock_hist.append((time.perf_counter(), wraps + pos / float(cycle)))
+        # Anchor the sample position at the end of this buffer to the actual DAC output time
+        now = time.perf_counter()
+        dac_delay = 0.0
+        if time_info is not None:
+            try:
+                dac_t = getattr(time_info, "outputBufferDacTime", 0.0)
+                cur_t = getattr(time_info, "currentTime", 0.0)
+                if dac_t and cur_t:
+                    delta = float(dac_t) - float(cur_t)
+                    if 0.0 <= delta < 1.0:
+                        dac_delay = delta
+            except Exception:
+                dac_delay = 0.0
+        end_time = now + dac_delay + (frames / float(self.sample_rate))
+        self._clock_hist.append((end_time, wraps + pos / float(cycle)))

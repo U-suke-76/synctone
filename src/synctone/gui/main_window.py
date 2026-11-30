@@ -695,8 +695,16 @@ class MainWindow(QMainWindow):
 
         if self.combo_out_device.count() > 0:
             self.settings.setValue("audio/output_device_name", self.combo_out_device.currentText())
+            out_meta = self.combo_out_device.currentData(Qt.ItemDataRole.UserRole + 1)
+            if isinstance(out_meta, tuple) and len(out_meta) == 2:
+                self.settings.setValue("audio/output_device_raw_name", out_meta[0])
+                self.settings.setValue("audio/output_device_hostapi", out_meta[1])
         if self.combo_in_device.count() > 0:
             self.settings.setValue("audio/input_device_name", self.combo_in_device.currentText())
+            in_meta = self.combo_in_device.currentData(Qt.ItemDataRole.UserRole + 1)
+            if isinstance(in_meta, tuple) and len(in_meta) == 2:
+                self.settings.setValue("audio/input_device_raw_name", in_meta[0])
+                self.settings.setValue("audio/input_device_hostapi", in_meta[1])
 
     def _on_volume_changed(self, value: int) -> None:
         self.vol_label.setText(f"{value}%")
@@ -704,11 +712,21 @@ class MainWindow(QMainWindow):
         self._save_settings()
 
     def _play_test_tone(self) -> None:
+        if self.test_worker is not None and self.test_worker.isRunning():
+            return
+        if self.worker is not None and self.worker.isRunning():
+            return
         out_idx = self.combo_out_device.currentData()
         amp = self.vol_slider.value() / 100.0
+        self.test_tone_btn.setEnabled(False)
         self.test_worker = TestToneWorker(out_device_idx=out_idx, amplitude=amp)
+        self.test_worker.finished.connect(self._on_test_tone_finished)
         self.test_worker.start()
         self.status_bar.showMessage(t("status_test_tone_played"))
+
+    def _on_test_tone_finished(self) -> None:
+        if self.worker is None or not self.worker.isRunning():
+            self.test_tone_btn.setEnabled(True)
 
     @staticmethod
     def _level_bar_style(color: str) -> str:
@@ -734,7 +752,12 @@ class MainWindow(QMainWindow):
         self._level_smoothed = 0.0
         self.level_bar.setValue(0)
         self.level_label.setText("-- dB")
-        self.level_bar.setStyleSheet(self._level_bar_style("#00e676"))
+        self._set_level_bar_color("#00e676")
+
+    def _set_level_bar_color(self, color: str) -> None:
+        if getattr(self, "_level_bar_color", None) != color:
+            self._level_bar_color = color
+            self.level_bar.setStyleSheet(self._level_bar_style(color))
 
     def _update_level_meter(self) -> None:
         """Poll peak level and update the meter (dB scale -60..0, fast attack / slow release)."""
@@ -752,7 +775,7 @@ class MainWindow(QMainWindow):
             color, text = "#ffca28", None
         else:
             color, text = "#00e676", None
-        self.level_bar.setStyleSheet(self._level_bar_style(color))
+        self._set_level_bar_color(color)
         if text:
             self.level_label.setText(text)
         else:
@@ -798,6 +821,8 @@ class MainWindow(QMainWindow):
         devices: List[AudioDeviceInfo],
         saved_name: str,
         is_output: bool,
+        saved_raw_name: str = "",
+        saved_hostapi: str = "",
     ) -> None:
         """Sort devices by host API preference, populate combo box, and select the best match."""
         devices.sort(
@@ -807,22 +832,34 @@ class MainWindow(QMainWindow):
                 d.name,
             )
         )
-        match_idx = -1
+        exact_match_idx = -1
+        name_match_idx = -1
+        legacy_match_idx = -1
         first_wasapi = -1
         for idx, dev in enumerate(devices):
             label = self._format_device_label(dev, is_output=is_output)
             combo.addItem(label, dev.index)
+            combo.setItemData(idx, (dev.name, dev.hostapi_name), Qt.ItemDataRole.UserRole + 1)
             is_def = dev.is_default_output if is_output else dev.is_default_input
             if "wasapi" in dev.hostapi_name.lower() and (first_wasapi == -1 or is_def):
                 first_wasapi = idx
+            if saved_raw_name and dev.name == saved_raw_name:
+                if saved_hostapi and dev.hostapi_name == saved_hostapi:
+                    exact_match_idx = idx
+                elif name_match_idx == -1:
+                    name_match_idx = idx
             if saved_name and (saved_name == label or saved_name in label):
-                match_idx = idx
+                legacy_match_idx = idx
 
+        match_idx = exact_match_idx if exact_match_idx >= 0 else (
+            name_match_idx if name_match_idx >= 0 else legacy_match_idx
+        )
         if combo.count() > 0:
             chosen = match_idx if match_idx >= 0 else (first_wasapi if first_wasapi >= 0 else 0)
             combo.setCurrentIndex(chosen)
 
     def _refresh_audio_devices(self) -> None:
+        prev_in_idx = self.combo_in_device.currentData()
         self.combo_out_device.blockSignals(True)
         self.combo_in_device.blockSignals(True)
         self.combo_out_device.clear()
@@ -832,9 +869,19 @@ class MainWindow(QMainWindow):
             out_devs, in_devs = self.audio_engine.get_devices()
             saved_out = str(self.settings.value("audio/output_device_name", "") or "")
             saved_in = str(self.settings.value("audio/input_device_name", "") or "")
+            saved_out_raw = str(self.settings.value("audio/output_device_raw_name", "") or "")
+            saved_out_api = str(self.settings.value("audio/output_device_hostapi", "") or "")
+            saved_in_raw = str(self.settings.value("audio/input_device_raw_name", "") or "")
+            saved_in_api = str(self.settings.value("audio/input_device_hostapi", "") or "")
 
-            self._populate_device_combo(self.combo_out_device, out_devs, saved_out, is_output=True)
-            self._populate_device_combo(self.combo_in_device, in_devs, saved_in, is_output=False)
+            self._populate_device_combo(
+                self.combo_out_device, out_devs, saved_out, is_output=True,
+                saved_raw_name=saved_out_raw, saved_hostapi=saved_out_api,
+            )
+            self._populate_device_combo(
+                self.combo_in_device, in_devs, saved_in, is_output=False,
+                saved_raw_name=saved_in_raw, saved_hostapi=saved_in_api,
+            )
 
             self.status_bar.showMessage(t("status_device_refreshed", out_count=len(out_devs), in_count=len(in_devs)))
         except Exception as e:
@@ -842,6 +889,11 @@ class MainWindow(QMainWindow):
         finally:
             self.combo_out_device.blockSignals(False)
             self.combo_in_device.blockSignals(False)
+            if (
+                self.combo_in_device.currentData() != prev_in_idx
+                and (self.worker is None or not self.worker.isRunning())
+            ):
+                self._start_level_monitor()
 
     # --- OBS Integration ---
     def _toggle_obs_connection(self) -> None:
@@ -1060,6 +1112,8 @@ class MainWindow(QMainWindow):
         self._level_timer.start()
 
         self.measure_btn.setEnabled(False)
+        self.test_tone_btn.setEnabled(False)
+        self.vol_slider.setEnabled(False)
         self.measure_btn.setText(t("btn_measuring", current=1, total=total_runs))
         self.progress_bar.setRange(0, total_runs)
         self.progress_bar.setValue(0)
@@ -1090,6 +1144,8 @@ class MainWindow(QMainWindow):
     def _on_measurement_finished(self, multi: MultiMeasureResult, best_recorded: np.ndarray) -> None:
         self._end_measurement_level_meter()
         self.measure_btn.setEnabled(True)
+        self.test_tone_btn.setEnabled(True)
+        self.vol_slider.setEnabled(True)
         self.measure_btn.setText(t("btn_start_measure"))
         self.progress_bar.setValue(self.progress_bar.maximum())
 
@@ -1121,6 +1177,8 @@ class MainWindow(QMainWindow):
     def _on_measurement_error(self, error_msg: str) -> None:
         self._end_measurement_level_meter()
         self.measure_btn.setEnabled(True)
+        self.test_tone_btn.setEnabled(True)
+        self.vol_slider.setEnabled(True)
         self.measure_btn.setText(t("btn_start_measure"))
         self.progress_bar.setValue(0)
         self.status_bar.showMessage(t("status_error"))
@@ -1354,8 +1412,15 @@ class MainWindow(QMainWindow):
         cur_video_source = self._get_selected_obs_video_source_name()
 
         if self.verifier_window is None or not self.verifier_window.isVisible():
+            if self.verifier_window is not None:
+                try:
+                    self.verifier_window.close()
+                    self.verifier_window.deleteLater()
+                except Exception:
+                    pass
+                self.verifier_window = None
             dummy = os.environ.get("SYNCTONE_TEST_DUMMY_AUDIO", "0") == "1"
-            self.verifier_window = SyncVerifierWindow(
+            win = SyncVerifierWindow(
                 obs_client=self.obs_client,
                 output_device_idx=out_idx,
                 current_obs_source=cur_source,
@@ -1365,6 +1430,9 @@ class MainWindow(QMainWindow):
                 dummy_mode=dummy,
                 parent=self,
             )
+            win.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+            win.destroyed.connect(lambda: setattr(self, "verifier_window", None))
+            self.verifier_window = win
             self.verifier_window.show()
         else:
             self.verifier_window.update_device_and_source(out_idx, cur_source, cur_video_source)
@@ -1458,9 +1526,11 @@ class MainWindow(QMainWindow):
         self._level_timer.stop()
         self.level_monitor.stop()
         if self.test_worker is not None and self.test_worker.isRunning():
-            self.test_worker.wait(1000)
+            self.test_worker.requestInterruption()
+            self.test_worker.wait(5000)
         if self.worker is not None and self.worker.isRunning():
-            self.worker.wait(1000)
+            self.worker.requestInterruption()
+            self.worker.wait(5000)
         if self.verifier_window is not None:
             try:
                 self.verifier_window.close()

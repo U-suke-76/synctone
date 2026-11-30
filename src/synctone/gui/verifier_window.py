@@ -65,8 +65,13 @@ class SyncCanvas(QWidget):
             painter.fillRect(0, 0, w, h, QColor("#101016"))
 
             # Obtain current player phase (-0.5 to +0.5; 0.0 at center hit / beep)
-            phase = self.player.get_phase() if self.player.is_running else -0.5
+            # Use sub-millisecond continuous clock phase (DAC-anchored) instead of block-quantized get_phase()
             is_running = self.player.is_running
+            if is_running:
+                clock_phase = self.player.get_clock_phase()
+                phase = clock_phase if clock_phase < 0.5 else clock_phase - 1.0
+            else:
+                phase = -0.5
 
             # Trigger flash intensity when phase approaches center (hit point)
             if is_running and abs(phase) < 0.035:

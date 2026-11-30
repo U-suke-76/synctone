@@ -53,10 +53,10 @@ class MeasurementWorker(QThread):
         self.in_device_idx = in_device_idx
         self.total_runs = total_runs
 
-    def _record_once(self) -> np.ndarray:
+    def _record_once(self, engine: AudioEngine, ref_signal: np.ndarray) -> np.ndarray:
         """Play the reference chirp and record the loopback signal."""
-        return self.audio_engine.play_and_record(
-            playback_data=self.analyzer.reference_signal,
+        return engine.play_and_record(
+            playback_data=ref_signal,
             output_device_idx=self.out_device_idx,
             input_device_idx=self.in_device_idx,
             record_extra_seconds=0.4,
@@ -65,25 +65,43 @@ class MeasurementWorker(QThread):
 
     def run(self):
         try:
+            # Snapshot analyzer/engine state so GUI changes (e.g. volume) cannot race with worker
+            local_analyzer = ChirpAnalyzer(
+                sample_rate=self.analyzer.sample_rate,
+                f_start=self.analyzer.f_start,
+                f_end=self.analyzer.f_end,
+                duration=self.analyzer.duration,
+                pre_padding=self.analyzer.pre_padding,
+                post_padding=self.analyzer.post_padding,
+                amplitude=self.analyzer.amplitude,
+            )
+            local_engine = AudioEngine(sample_rate=self.audio_engine.sample_rate)
+
             results: List[DelayEstimateResult] = []
             recordeds: List[np.ndarray] = []
 
             for run_idx in range(self.total_runs):
+                if self.isInterruptionRequested():
+                    return
                 self.step_progress.emit(run_idx + 1, self.total_runs)
                 try:
-                    recorded = self._record_once()
-                except Exception:
+                    recorded = self._record_once(local_engine, local_analyzer.reference_signal)
+                except sd.PortAudioError:
                     # Fallback to device native sample rate (e.g. 44100 Hz) if 48000 Hz fails
                     alt_sr = AudioEngine.get_device_default_samplerate(
                         output_device_idx=self.out_device_idx,
                         input_device_idx=self.in_device_idx,
                         fallback=44100,
                     )
-                    self.audio_engine.set_sample_rate(alt_sr)
-                    self.analyzer.set_sample_rate(alt_sr)
-                    recorded = self._record_once()
+                    if alt_sr == local_engine.sample_rate:
+                        raise
+                    local_engine.set_sample_rate(alt_sr)
+                    local_analyzer.set_sample_rate(alt_sr)
+                    recorded = self._record_once(local_engine, local_analyzer.reference_signal)
 
-                res = self.analyzer.estimate_delay(recorded_signal=recorded)
+                if self.isInterruptionRequested():
+                    return
+                res = local_analyzer.estimate_delay(recorded_signal=recorded)
                 results.append(res)
                 recordeds.append(recorded)
 
@@ -94,7 +112,8 @@ class MeasurementWorker(QThread):
             best_recorded = recordeds[multi_result.best_index]
             self.finished_measurement.emit(multi_result, best_recorded)
         except Exception as e:
-            self.error_occurred.emit(str(e))
+            if not self.isInterruptionRequested():
+                self.error_occurred.emit(str(e))
 
 
 class RecordingAnalysisWorker(QThread):
