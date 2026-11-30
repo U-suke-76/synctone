@@ -511,6 +511,27 @@ class ObsClient:
                 True,
             )
 
+        # Resolve the exact OBS-formatted window selector string from OBS's own window list
+        # so game_capture / window_capture always hooks reliably regardless of class name escaping.
+        try:
+            win_props = client.get_input_properties_list_property_items(active_name, "window")
+            win_items = getattr(win_props, "property_items", []) or []
+            title_lower = window_title.lower()
+            matched_win = None
+            for item in win_items:
+                item_name = str(item.get("itemName", ""))
+                item_val = str(item.get("itemValue", ""))
+                if not item_val:
+                    continue
+                if title_lower in item_name.lower() or title_lower in item_val.lower():
+                    matched_win = item_val
+                    break
+            if matched_win and matched_win != settings.get("window"):
+                settings["window"] = matched_win
+                client.set_input_settings(active_name, settings, overlay=True)
+        except Exception:
+            pass
+
         # Hide the other capture source if it exists in the measurement scene
         if self.get_input_kind(other_name):
             try:
