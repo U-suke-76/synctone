@@ -3,7 +3,11 @@ from PyInstaller.utils.hooks import collect_all
 
 datas = []
 binaries = []
-hiddenimports = []
+hiddenimports = [
+    # pyqtgraph dynamically imports QtOpenGL via importlib in OpenGLHelpers.py
+    'PySide6.QtOpenGL',
+    'PySide6.QtOpenGLWidgets',
+]
 tmp_ret = collect_all('sounddevice')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 # PyAV (FFmpeg libraries) for decoding OBS recordings in the AV sync analysis
@@ -12,9 +16,7 @@ datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 
 
 excludes = [
-    # Qt6 unused components (SyncTone only uses QtWidgets, QtGui, QtCore, and basic pyqtgraph dependencies)
-    'PySide6.QtOpenGL',
-    'PySide6.QtOpenGLWidgets',
+    # Qt6 unused components (SyncTone uses QtWidgets, QtGui, QtCore, and QtOpenGL required by pyqtgraph)
     'PySide6.QtQuick',
     'PySide6.QtQuickWidgets',
     'PySide6.QtQml',
