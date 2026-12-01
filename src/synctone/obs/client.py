@@ -426,45 +426,59 @@ class ObsClient:
         elif item_id is not None:
             client.set_scene_item_enabled(scene_name, item_id, visible)
 
-    def prepare_measurement_scene(
-        self,
-        template_video_source: Optional[str],
-        window_title: str,
-        exe_name: str = "SyncTone.exe",
-        audio_source: Optional[str] = None,
-        window_class: str = "QtWindow",
-        output_device_name: Optional[str] = None,
-    ) -> Tuple[str, str]:
-        """Prepare and switch to the dedicated SyncTone measurement scene.
-
-        Creates (or updates) a cloned capture source matching the template video source's
-        capture kind (game_capture vs window_capture) and current render delay without
-        modifying the user's original scenes or sources. Also creates a dedicated audio
-        output capture source (default device) with the selected audio source's sync offset
-        so beeps are guaranteed to be recorded.
-
-        Returns:
-            (original_scene_name, capture_kind)
-        """
-        client = self._ensure_connected()
-        original_scene = self.get_current_scene()
-
-        # Determine capture kind & current render delay from the user's selected video source
-        template_kind = self.get_input_kind(template_video_source) if template_video_source else ""
-        capture_kind = "game_capture" if template_kind == "game_capture" else "window_capture"
-        cur_delay = 0
-        if template_video_source:
-            try:
-                cur_delay = self.get_render_delay(template_video_source)
-            except Exception:
-                cur_delay = 0
-
-        # Ensure measurement scene exists
+    def _ensure_measurement_scene(self, client: obs.ReqClient) -> None:
+        """Create the dedicated measurement scene if it does not already exist."""
         scenes_res = client.get_scene_list()
         scene_names = {s.get("sceneName") for s in getattr(scenes_res, "scenes", [])}
         if MEASUREMENT_SCENE_NAME not in scene_names:
             client.create_scene(MEASUREMENT_SCENE_NAME)
 
+    @staticmethod
+    def _build_capture_settings(
+        capture_kind: str, window_title: str, window_class: str, exe_name: str
+    ) -> dict[str, Any]:
+        """Build OBS input settings for game_capture or window_capture."""
+        win_spec = f"{window_title}:{window_class}:{exe_name}"
+        if capture_kind == "game_capture":
+            return {
+                "capture_mode": "window",
+                "window": win_spec,
+                "priority": 0,
+            }
+        return {
+            "window": win_spec,
+            "priority": 0,
+            "method": 2,  # Windows 10/11 Graphics Capture (WGC)
+        }
+
+    def _resolve_obs_window_selector(
+        self, client: obs.ReqClient, source_name: str, window_title: str
+    ) -> Optional[str]:
+        """Look up the exact OBS-formatted window selector string from OBS's own window list."""
+        try:
+            win_props = client.get_input_properties_list_property_items(source_name, "window")
+            win_items = getattr(win_props, "property_items", []) or []
+            title_lower = window_title.lower()
+            for item in win_items:
+                item_name = str(item.get("itemName", ""))
+                item_val = str(item.get("itemValue", ""))
+                if not item_val:
+                    continue
+                if title_lower in item_name.lower() or title_lower in item_val.lower():
+                    return item_val
+        except Exception:
+            pass
+        return None
+
+    def _setup_measurement_video_source(
+        self,
+        client: obs.ReqClient,
+        capture_kind: str,
+        window_title: str,
+        window_class: str,
+        exe_name: str,
+    ) -> str:
+        """Create or update the active measurement capture source and hide the unused one."""
         # Use distinct source names for window_capture vs game_capture to avoid 601 name conflicts
         active_name = (
             MEASUREMENT_GAME_SOURCE_NAME if capture_kind == "game_capture" else MEASUREMENT_WINDOW_SOURCE_NAME
@@ -473,20 +487,7 @@ class ObsClient:
             MEASUREMENT_WINDOW_SOURCE_NAME if capture_kind == "game_capture" else MEASUREMENT_GAME_SOURCE_NAME
         )
 
-        # Build OBS window selector string with exact Windows class name (priority 0 = match by title)
-        win_spec = f"{window_title}:{window_class}:{exe_name}"
-        if capture_kind == "game_capture":
-            settings: dict[str, Any] = {
-                "capture_mode": "window",
-                "window": win_spec,
-                "priority": 0,
-            }
-        else:
-            settings = {
-                "window": win_spec,
-                "priority": 0,
-                "method": 2,  # Windows 10/11 Graphics Capture (WGC)
-            }
+        settings = self._build_capture_settings(capture_kind, window_title, window_class, exe_name)
 
         # Reuse existing input or create a new one, then ensure it is visible in the measurement scene.
         # Avoid calling set_input_settings when settings already match so OBS game_capture doesn't drop its hook.
@@ -511,26 +512,14 @@ class ObsClient:
                 True,
             )
 
-        # Resolve the exact OBS-formatted window selector string from OBS's own window list
-        # so game_capture / window_capture always hooks reliably regardless of class name escaping.
-        try:
-            win_props = client.get_input_properties_list_property_items(active_name, "window")
-            win_items = getattr(win_props, "property_items", []) or []
-            title_lower = window_title.lower()
-            matched_win = None
-            for item in win_items:
-                item_name = str(item.get("itemName", ""))
-                item_val = str(item.get("itemValue", ""))
-                if not item_val:
-                    continue
-                if title_lower in item_name.lower() or title_lower in item_val.lower():
-                    matched_win = item_val
-                    break
-            if matched_win and matched_win != settings.get("window"):
-                settings["window"] = matched_win
+        # Resolve the exact OBS-formatted window selector string so capture hooks reliably
+        matched_win = self._resolve_obs_window_selector(client, active_name, window_title)
+        if matched_win and matched_win != settings.get("window"):
+            settings["window"] = matched_win
+            try:
                 client.set_input_settings(active_name, settings, overlay=True)
-        except Exception:
-            pass
+            except Exception:
+                pass
 
         # Hide the other capture source if it exists in the measurement scene
         if self.get_input_kind(other_name):
@@ -539,8 +528,46 @@ class ObsClient:
             except Exception:
                 pass
 
-        # Create/update a dedicated standard WASAPI output capture (hardware-clock stable; avoids
-        # wasapi_process_output_capture's random timestamp offset) and match SyncTone's playback device.
+        return active_name
+
+    def _resolve_wasapi_device_id(
+        self, client: obs.ReqClient, output_device_name: Optional[str]
+    ) -> str:
+        """Match SyncTone's playback device name against OBS WASAPI output device_id list."""
+        if not output_device_name:
+            return "default"
+        matched_device_id = "default"
+        try:
+            props_res = client.get_input_properties_list_property_items(
+                MEASUREMENT_AUDIO_SOURCE_NAME, "device_id"
+            )
+            items = getattr(props_res, "property_items", []) or []
+            needle = output_device_name.lower()
+            best_partial_len = 0
+            for item in items:
+                item_name = str(item.get("itemName", ""))
+                item_val = str(item.get("itemValue", ""))
+                if not item_val or item_val == "default":
+                    continue
+                low_name = item_name.lower()
+                if needle == low_name:
+                    return item_val
+                if needle in low_name or low_name in needle:
+                    overlap = min(len(needle), len(low_name))
+                    if overlap > best_partial_len:
+                        best_partial_len = overlap
+                        matched_device_id = item_val
+        except Exception:
+            return "default"
+        return matched_device_id
+
+    def _setup_measurement_audio_source(
+        self,
+        client: obs.ReqClient,
+        audio_source: Optional[str],
+        output_device_name: Optional[str],
+    ) -> None:
+        """Create/update the dedicated WASAPI output capture source with matching sync offset."""
         audio_offset_ms = 0
         if audio_source:
             try:
@@ -560,32 +587,7 @@ class ObsClient:
             else:
                 self._ensure_scene_item(MEASUREMENT_SCENE_NAME, MEASUREMENT_AUDIO_SOURCE_NAME, visible=True)
 
-            matched_device_id = "default"
-            if output_device_name:
-                try:
-                    props_res = client.get_input_properties_list_property_items(
-                        MEASUREMENT_AUDIO_SOURCE_NAME, "device_id"
-                    )
-                    items = getattr(props_res, "property_items", []) or []
-                    needle = output_device_name.lower()
-                    best_partial_len = 0
-                    for item in items:
-                        item_name = str(item.get("itemName", ""))
-                        item_val = str(item.get("itemValue", ""))
-                        if not item_val or item_val == "default":
-                            continue
-                        low_name = item_name.lower()
-                        if needle == low_name:
-                            matched_device_id = item_val
-                            break
-                        if needle in low_name or low_name in needle:
-                            overlap = min(len(needle), len(low_name))
-                            if overlap > best_partial_len:
-                                best_partial_len = overlap
-                                matched_device_id = item_val
-                except Exception:
-                    matched_device_id = "default"
-
+            matched_device_id = self._resolve_wasapi_device_id(client, output_device_name)
             client.set_input_settings(
                 MEASUREMENT_AUDIO_SOURCE_NAME,
                 {"device_id": matched_device_id},
@@ -595,16 +597,55 @@ class ObsClient:
         except Exception:
             pass
 
-        # Sync render delay filter to match the template video source
-        if cur_delay > 0:
-            self.set_render_delay(active_name, cur_delay)
+    def _sync_measurement_render_delay(self, source_name: str, delay_ms: int) -> None:
+        """Apply or remove the render delay filter on the measurement capture source."""
+        if delay_ms > 0:
+            self.set_render_delay(source_name, delay_ms)
         else:
             try:
-                self.remove_render_delay(active_name)
+                self.remove_render_delay(source_name)
             except Exception:
                 pass
 
-        # Switch to the dedicated measurement scene
+    def prepare_measurement_scene(
+        self,
+        template_video_source: Optional[str],
+        window_title: str,
+        exe_name: str = "SyncTone.exe",
+        audio_source: Optional[str] = None,
+        window_class: str = "QtWindow",
+        output_device_name: Optional[str] = None,
+    ) -> Tuple[str, str]:
+        """Prepare and switch to the dedicated SyncTone measurement scene.
+
+        Creates (or updates) a cloned capture source matching the template video source's
+        capture kind (game_capture vs window_capture) and current render delay without
+        modifying the user's original scenes or sources. Also creates a dedicated audio
+        output capture source (default device) with the selected audio source's sync offset
+        so beeps are guaranteed to be recorded.
+
+        Returns:
+            (original_scene_name, capture_kind)
+        """
+        client = self._ensure_connected()
+        original_scene = self.get_current_scene()
+
+        template_kind = self.get_input_kind(template_video_source) if template_video_source else ""
+        capture_kind = "game_capture" if template_kind == "game_capture" else "window_capture"
+        cur_delay = 0
+        if template_video_source:
+            try:
+                cur_delay = self.get_render_delay(template_video_source)
+            except Exception:
+                cur_delay = 0
+
+        self._ensure_measurement_scene(client)
+        active_name = self._setup_measurement_video_source(
+            client, capture_kind, window_title, window_class, exe_name
+        )
+        self._setup_measurement_audio_source(client, audio_source, output_device_name)
+        self._sync_measurement_render_delay(active_name, cur_delay)
+
         self.set_current_scene(MEASUREMENT_SCENE_NAME)
         return original_scene, capture_kind
 
