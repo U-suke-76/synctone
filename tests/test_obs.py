@@ -133,3 +133,38 @@ def test_obs_client_set_render_delay_create_and_clamp():
         "Game Capture HD", "SyncTone 映像遅延", True
     )
 
+
+def test_obs_client_is_connected_and_check_connection():
+    """Verify is_connected does not issue RPC while check_connection verifies and resets on failure."""
+    client = ObsClient()
+    assert client.is_connected is False
+    assert client.check_connection() is False
+
+    mock_req = MagicMock()
+    client._client = mock_req
+
+    assert client.is_connected is True
+    mock_req.get_version.assert_not_called()
+
+    assert client.check_connection() is True
+    mock_req.get_version.assert_called_once()
+
+    mock_req.get_version.side_effect = RuntimeError("connection lost")
+    assert client.check_connection() is False
+    assert client.is_connected is False
+
+
+def test_obs_client_remove_render_delay():
+    """Verify remove_render_delay removes only matching SyncTone gpu_delay filters."""
+    client = ObsClient()
+    mock_req = MagicMock()
+    mock_req.get_source_filter_list.return_value = MagicMock(filters=[
+        {"filterKind": "gpu_delay", "filterName": "Other Delay", "filterSettings": {"delay_ms": 50}},
+        {"filterKind": "gpu_delay", "filterName": "SyncTone 映像遅延", "filterSettings": {"delay_ms": 120}},
+        {"filterKind": "color_filter", "filterName": "SyncTone Color", "filterSettings": {}},
+    ])
+    client._client = mock_req
+
+    client.remove_render_delay("Game Capture HD")
+    mock_req.remove_source_filter.assert_called_once_with("Game Capture HD", "SyncTone 映像遅延")
+

@@ -85,6 +85,30 @@ def test_sync_audio_player_logic():
     assert not player.is_running
 
 
+def test_sync_audio_player_callback_wraparound_and_long_frames():
+    """Verify vectorized _audio_callback matches sample-by-sample output across cycle wraparound."""
+    from synctone.core.verifier_audio import SyncAudioPlayer
+
+    player = SyncAudioPlayer(sample_rate=48000, bpm=120.0, dummy_mode=True)
+    # Use small synthetic cycle and tone to exercise wraparound and frames > cycle
+    tone = np.array([0.2, 0.5, 0.8], dtype=np.float32)
+    player._tone_samples = tone
+    player._cycle_samples = 6
+    player._current_sample_in_cycle = 4  # starts near end of cycle
+
+    frames = 15  # spans more than 2 full cycles
+    outdata = np.zeros((frames, 2), dtype=np.float32)
+    player._audio_callback(outdata, frames, None, None)
+
+    expected = np.array(
+        [0.0, 0.0, 0.2, 0.5, 0.8, 0.0, 0.0, 0.0, 0.2, 0.5, 0.8, 0.0, 0.0, 0.0, 0.2],
+        dtype=np.float32,
+    )
+    assert np.allclose(outdata[:, 0], expected)
+    assert np.allclose(outdata[:, 1], expected)
+    assert player._current_sample_in_cycle == (4 + frames) % 6
+
+
 def test_sync_canvas_render(qapp):
     """Verify SyncCanvas rendering in both beep and click modes without exceptions."""
     from synctone.core.verifier_audio import SyncAudioPlayer

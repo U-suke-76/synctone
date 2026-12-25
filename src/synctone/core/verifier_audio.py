@@ -5,6 +5,8 @@ from typing import Optional
 import numpy as np
 import sounddevice as sd
 
+from synctone.core.audio_io import AudioEngine
+
 
 def generate_click_sound(
     sample_rate: int = 48000,
@@ -161,46 +163,35 @@ class SyncAudioPlayer:
             self._is_running = True
             return
 
-        try:
-            self._stream = sd.OutputStream(
-                samplerate=self.sample_rate,
-                channels=2,
-                dtype="float32",
-                device=self.output_device_idx,
-                callback=self._audio_callback,
-                blocksize=512,
-            )
-            self._stream.start()
-            self._use_fallback = False
-            self._is_running = True
-        except Exception:
-            # Try device default sample rate (e.g. 44100 Hz) if 48000 Hz is rejected by hardware
+        for sr in AudioEngine.get_candidate_samplerates(
+            preferred=self.sample_rate,
+            output_device_idx=self.output_device_idx,
+        ):
             try:
-                dev_info = sd.query_devices(self.output_device_idx, "output")
-                alt_sr = int(round(float(dev_info.get("default_samplerate", 44100))))
-                if alt_sr >= 8000 and alt_sr != self.sample_rate:
-                    self.sample_rate = alt_sr
+                if sr != self.sample_rate:
+                    self.sample_rate = sr
                     self._tone_samples = self._prepare_tone()
                     self._cycle_samples = self._calc_cycle_samples()
-                    self._stream = sd.OutputStream(
-                        samplerate=self.sample_rate,
-                        channels=2,
-                        dtype="float32",
-                        device=self.output_device_idx,
-                        callback=self._audio_callback,
-                        blocksize=512,
-                    )
-                    self._stream.start()
-                    self._use_fallback = False
-                    self._is_running = True
-                    return
+                self._stream = sd.OutputStream(
+                    samplerate=self.sample_rate,
+                    channels=2,
+                    dtype="float32",
+                    device=self.output_device_idx,
+                    callback=self._audio_callback,
+                    blocksize=512,
+                )
+                self._stream.start()
+                self._use_fallback = False
+                self._is_running = True
+                return
             except Exception:
-                pass
-            # Fallback for devices without working hardware output (headless / mock test)
-            self._stream = None
-            self._fallback_start_time = time.perf_counter()
-            self._use_fallback = True
-            self._is_running = True
+                continue
+
+        # Fallback for devices without working hardware output (headless / mock test)
+        self._stream = None
+        self._fallback_start_time = time.perf_counter()
+        self._use_fallback = True
+        self._is_running = True
 
 
     def stop(self) -> None:
@@ -239,23 +230,27 @@ class SyncAudioPlayer:
             return rel - 1.0
 
     def _audio_callback(self, outdata: np.ndarray, frames: int, time_info, status) -> None:
-        """Real-time sounddevice output stream callback (strictly lock-free)."""
-        cycle = self._cycle_samples
+        """Real-time sounddevice output stream callback (strictly lock-free, vectorized)."""
+        cycle = max(1, self._cycle_samples)
         tone = self._tone_samples
         tone_len = len(tone)
 
-        buf = np.zeros((frames, 2), dtype=np.float32)
+        outdata.fill(0.0)
         pos = self._current_sample_in_cycle
+        written = 0
 
-        for i in range(frames):
-            if pos < tone_len:
-                sample_val = tone[pos]
-                buf[i, 0] = sample_val
-                buf[i, 1] = sample_val
-
-            pos += 1
+        while written < frames:
             if pos >= cycle:
-                pos = 0
+                pos %= cycle
+            chunk = min(frames - written, cycle - pos)
+            if pos < tone_len:
+                copy_len = min(chunk, tone_len - pos)
+                seg = tone[pos:pos + copy_len]
+                outdata[written:written + copy_len, 0] = seg
+                outdata[written:written + copy_len, 1] = seg
+            pos += chunk
+            written += chunk
 
+        if pos >= cycle:
+            pos %= cycle
         self._current_sample_in_cycle = pos
-        outdata[:] = buf

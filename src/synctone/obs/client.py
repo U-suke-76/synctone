@@ -66,11 +66,14 @@ class ObsClient:
 
     @property
     def is_connected(self) -> bool:
-        """Check if client is currently connected to OBS."""
+        """Check whether an OBS client session object is currently held."""
+        return self._client is not None
+
+    def check_connection(self) -> bool:
+        """Actively verify connectivity to OBS via a lightweight get_version RPC."""
         if self._client is None:
             return False
         try:
-            # Lightweight check: get version
             self._client.get_version()
             return True
         except Exception:
@@ -163,6 +166,43 @@ class ObsClient:
         except Exception as e:
             raise RuntimeError(f"Failed to set sync offset for '{source_name}': {e}") from e
 
+    @staticmethod
+    def _extract_filter_fields(f: object) -> tuple[str, str, dict]:
+        """Extract (filter_kind, filter_name, filter_settings) from dict or object."""
+        if isinstance(f, dict):
+            f_kind = str(f.get("filterKind", ""))
+            f_name = str(f.get("filterName", ""))
+            f_settings = f.get("filterSettings", {})
+        else:
+            f_kind = str(getattr(f, "filter_kind", ""))
+            f_name = str(getattr(f, "filter_name", ""))
+            f_settings = getattr(f, "filter_settings", {})
+        if not isinstance(f_settings, dict):
+            f_settings = {}
+        return f_kind, f_name, f_settings
+
+    def _find_gpu_delay_filter(
+        self,
+        source_name: str,
+        preferred_name: Optional[str] = None,
+    ) -> Optional[tuple[str, int]]:
+        """Find a gpu_delay filter on the source and return (filter_name, delay_ms)."""
+        filters_res = self._client.get_source_filter_list(source_name)
+        filters = getattr(filters_res, "filters", [])
+        fallback: Optional[tuple[str, int]] = None
+        for f in filters:
+            f_kind, f_name, f_settings = self._extract_filter_fields(f)
+            if f_kind != "gpu_delay":
+                continue
+            delay_ms = int(f_settings.get("delay_ms", 0))
+            if preferred_name is None:
+                return f_name, delay_ms
+            if f_name == preferred_name or "synctone" in f_name.lower():
+                return f_name, delay_ms
+            if fallback is None:
+                fallback = (f_name, delay_ms)
+        return fallback
+
     def get_video_sources(self) -> List[ObsVideoSource]:
         """Fetch list of video-capable input sources from OBS along with their render delay."""
         if not self.is_connected:
@@ -183,16 +223,9 @@ class ObsClient:
             delay_ms = 0
             found_filter_name: Optional[str] = None
             try:
-                filters_res = self._client.get_source_filter_list(name)
-                filters = getattr(filters_res, "filters", [])
-                for f in filters:
-                    f_kind = f.get("filterKind") if isinstance(f, dict) else getattr(f, "filter_kind", "")
-                    if f_kind == "gpu_delay":
-                        found_filter_name = f.get("filterName") if isinstance(f, dict) else getattr(f, "filter_name", "")
-                        f_settings = f.get("filterSettings", {}) if isinstance(f, dict) else getattr(f, "filter_settings", {})
-                        if isinstance(f_settings, dict):
-                            delay_ms = int(f_settings.get("delay_ms", 0))
-                        break
+                found = self._find_gpu_delay_filter(name)
+                if found is not None:
+                    found_filter_name, delay_ms = found
             except Exception:
                 pass
 
@@ -213,15 +246,8 @@ class ObsClient:
             raise ConnectionError("Not connected to OBS Studio.")
 
         try:
-            filters_res = self._client.get_source_filter_list(source_name)
-            filters = getattr(filters_res, "filters", [])
-            for f in filters:
-                f_kind = f.get("filterKind") if isinstance(f, dict) else getattr(f, "filter_kind", "")
-                if f_kind == "gpu_delay":
-                    f_settings = f.get("filterSettings", {}) if isinstance(f, dict) else getattr(f, "filter_settings", {})
-                    if isinstance(f_settings, dict):
-                        return int(f_settings.get("delay_ms", 0))
-            return 0
+            found = self._find_gpu_delay_filter(source_name)
+            return found[1] if found is not None else 0
         except Exception as e:
             raise RuntimeError(f"Failed to get render delay for '{source_name}': {e}") from e
 
@@ -250,17 +276,9 @@ class ObsClient:
         # Check existing filters on the source
         existing_filter_name: Optional[str] = None
         try:
-            filters_res = self._client.get_source_filter_list(source_name)
-            filters = getattr(filters_res, "filters", [])
-            for f in filters:
-                f_kind = f.get("filterKind") if isinstance(f, dict) else getattr(f, "filter_kind", "")
-                f_name = f.get("filterName") if isinstance(f, dict) else getattr(f, "filter_name", "")
-                if f_kind == "gpu_delay":
-                    if f_name == filter_name or "synctone" in str(f_name).lower():
-                        existing_filter_name = f_name
-                        break
-                    elif existing_filter_name is None:
-                        existing_filter_name = f_name
+            found = self._find_gpu_delay_filter(source_name, preferred_name=filter_name)
+            if found is not None:
+                existing_filter_name = found[0]
         except Exception:
             pass
 
@@ -311,9 +329,8 @@ class ObsClient:
             filters_res = self._client.get_source_filter_list(source_name)
             filters = getattr(filters_res, "filters", [])
             for f in filters:
-                f_kind = f.get("filterKind") if isinstance(f, dict) else getattr(f, "filter_kind", "")
-                f_name = f.get("filterName") if isinstance(f, dict) else getattr(f, "filter_name", "")
-                if f_kind == "gpu_delay" and (f_name == filter_name or "synctone" in str(f_name).lower()):
+                f_kind, f_name, _ = self._extract_filter_fields(f)
+                if f_kind == "gpu_delay" and (f_name == filter_name or "synctone" in f_name.lower()):
                     self._client.remove_source_filter(source_name, f_name)
         except Exception as e:
             raise RuntimeError(f"Failed to remove render delay filter from '{source_name}': {e}") from e

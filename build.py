@@ -1,6 +1,5 @@
 """Build script to generate standalone SyncTone.exe using PyInstaller."""
 
-import os
 import subprocess
 import sys
 from pathlib import Path

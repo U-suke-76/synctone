@@ -146,6 +146,13 @@ class TestAudioEngine:
             sr = AudioEngine.get_device_default_samplerate(input_device_idx=1, fallback=48000)
         assert sr == 48000
 
+    def test_get_candidate_samplerates_deduplicates_and_orders(self):
+        with patch.object(AudioEngine, "get_device_default_samplerate", return_value=44100):
+            assert AudioEngine.get_candidate_samplerates(48000, input_device_idx=1) == [48000, 44100]
+
+        with patch.object(AudioEngine, "get_device_default_samplerate", return_value=48000):
+            assert AudioEngine.get_candidate_samplerates(48000, input_device_idx=1) == [48000]
+
     def test_play_and_record_pads_trailing_silence_for_1d_input(self):
         engine = AudioEngine(sample_rate=1000)
         playback = np.ones(100, dtype=np.float32)

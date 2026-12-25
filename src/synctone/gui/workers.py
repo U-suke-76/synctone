@@ -22,12 +22,10 @@ class TestToneWorker(QThread):
         self.amplitude = amplitude
 
     def run(self):
-        for sr in [
-            48000,
-            AudioEngine.get_device_default_samplerate(
-                output_device_idx=self.out_device_idx, fallback=44100
-            ),
-        ]:
+        for sr in AudioEngine.get_candidate_samplerates(
+            preferred=48000,
+            output_device_idx=self.out_device_idx,
+        ):
             try:
                 # 0.25 second gentle sine tone (880 Hz, A5) with smooth envelope
                 t = np.linspace(0, 0.25, int(sr * 0.25), endpoint=False)

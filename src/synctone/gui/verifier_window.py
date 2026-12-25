@@ -11,6 +11,7 @@ from PySide6.QtGui import QPainter, QColor, QPen, QBrush, QFont, QKeyEvent
 
 from synctone.core.verifier_audio import SyncAudioPlayer
 from synctone.obs.client import ObsClient
+from synctone.gui.styles import VERIFIER_THEME_QSS
 from synctone.i18n import t
 
 
@@ -250,87 +251,7 @@ class SyncVerifierWindow(QDialog):
         self.retranslate_ui()
 
     def _apply_dark_theme(self) -> None:
-        self.setStyleSheet("""
-            QDialog {
-                background-color: #121218;
-                color: #e0e0e0;
-                font-family: 'Segoe UI', 'Meiryo', sans-serif;
-            }
-            QFrame#obs_hint_banner {
-                background-color: #151e34;
-                border: 1px solid #1e3a6a;
-                border-radius: 6px;
-                padding: 6px 10px;
-            }
-            QFrame#ctrl_panel {
-                background-color: #181824;
-                border: 1px solid #2a2a38;
-                border-radius: 8px;
-                padding: 10px;
-            }
-            QPushButton {
-                background-color: #232334;
-                border: 1px solid #3d3d52;
-                border-radius: 5px;
-                padding: 6px 12px;
-                color: #ffffff;
-                font-weight: 500;
-            }
-            QPushButton:hover {
-                background-color: #313148;
-                border-color: #5c5c7a;
-            }
-            QPushButton#play_btn {
-                background-color: #00897b;
-                border: 1px solid #26a69a;
-                font-weight: bold;
-                font-size: 13px;
-                padding: 8px 20px;
-                border-radius: 6px;
-            }
-            QPushButton#play_btn:hover {
-                background-color: #009688;
-            }
-            QPushButton#stop_btn {
-                background-color: #c62828;
-                border: 1px solid #e53935;
-                font-weight: bold;
-                font-size: 13px;
-                padding: 8px 20px;
-                border-radius: 6px;
-            }
-            QPushButton#stop_btn:hover {
-                background-color: #d32f2f;
-            }
-            QRadioButton {
-                color: #ccccdd;
-                font-size: 12px;
-                font-weight: bold;
-                spacing: 6px;
-            }
-            QRadioButton::indicator {
-                width: 14px;
-                height: 14px;
-            }
-            QSlider::groove:horizontal {
-                border: 1px solid #2a2a38;
-                height: 6px;
-                background: #1a1a24;
-                border-radius: 3px;
-            }
-            QSlider::sub-page:horizontal {
-                background: #82aaff;
-                border-radius: 3px;
-            }
-            QSlider::handle:horizontal {
-                background: #ffffff;
-                border: 1px solid #82aaff;
-                width: 14px;
-                margin-top: -4px;
-                margin-bottom: -4px;
-                border-radius: 7px;
-            }
-        """)
+        self.setStyleSheet(VERIFIER_THEME_QSS)
 
     def _init_ui(self) -> None:
         main_layout = QVBoxLayout(self)
