@@ -25,6 +25,7 @@ class InputLevelMonitor:
 
     def __init__(self) -> None:
         self._stream: Optional[sd.InputStream] = None
+        self._lock = threading.Lock()
         self._peak: float = 0.0
 
     @property
@@ -33,13 +34,17 @@ class InputLevelMonitor:
 
     def _callback(self, indata, frames, time_info, status) -> None:
         peak = float(np.max(np.abs(indata))) if frames > 0 else 0.0
-        if peak > self._peak:
-            self._peak = peak
+        with self._lock:
+            if peak > self._peak:
+                self._peak = peak
 
     def start(self, input_device_idx: Optional[int] = None) -> None:
         """Open the input stream, falling back to the device native sample rate on failure."""
         self.stop()
-        rates = [48000, AudioEngine.get_device_default_samplerate(input_device_idx=input_device_idx)]
+        rates = AudioEngine.get_candidate_samplerates(
+            preferred=48000,
+            input_device_idx=input_device_idx,
+        )
         last_err: Optional[Exception] = None
         for sr in rates:
             try:
@@ -53,7 +58,8 @@ class InputLevelMonitor:
                 )
                 stream.start()
                 self._stream = stream
-                self._peak = 0.0
+                with self._lock:
+                    self._peak = 0.0
                 return
             except Exception as e:
                 last_err = e
@@ -61,18 +67,21 @@ class InputLevelMonitor:
 
     def feed(self, peak: float) -> None:
         """Feed an externally measured peak (e.g. from the measurement stream)."""
-        if peak > self._peak:
-            self._peak = peak
+        with self._lock:
+            if peak > self._peak:
+                self._peak = peak
 
     def read_peak(self) -> float:
         """Return the peak amplitude (0.0-1.0+) since the last call and reset it."""
-        peak = self._peak
-        self._peak = 0.0
+        with self._lock:
+            peak = self._peak
+            self._peak = 0.0
         return peak
 
     def stop(self) -> None:
         stream, self._stream = self._stream, None
-        self._peak = 0.0
+        with self._lock:
+            self._peak = 0.0
         if stream is not None:
             try:
                 stream.stop()
@@ -146,6 +155,24 @@ class AudioEngine:
             except Exception:
                 pass
         return fallback
+
+    @staticmethod
+    def get_candidate_samplerates(
+        preferred: int = 48000,
+        output_device_idx: Optional[int] = None,
+        input_device_idx: Optional[int] = None,
+        fallback: int = 44100,
+    ) -> List[int]:
+        """Return deduplicated candidate sample rates starting with preferred."""
+        candidates = [int(preferred)]
+        native = AudioEngine.get_device_default_samplerate(
+            output_device_idx=output_device_idx,
+            input_device_idx=input_device_idx,
+            fallback=fallback,
+        )
+        if native >= 8000 and native not in candidates:
+            candidates.append(native)
+        return candidates
 
     def play_and_record(
         self,

@@ -7,7 +7,7 @@ import pyqtgraph as pg
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QCheckBox, QLabel, QPushButton, QButtonGroup
 )
-from PySide6.QtGui import QColor, QBrush, QPen
+from PySide6.QtGui import QColor
 from PySide6.QtCore import Qt
 
 from synctone.core.chirp import DelayEstimateResult

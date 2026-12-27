@@ -1,7 +1,7 @@
 """Chirp signal generator and cross-correlation delay estimator."""
 
 from dataclasses import dataclass
-from typing import Tuple, Optional, List
+from typing import Optional, List
 import numpy as np
 from scipy.signal import chirp, correlate, windows
 
@@ -256,39 +256,3 @@ class ChirpAnalyzer:
             lags=lags,
             is_inverted=is_inverted,
         )
-
-    def align_signals(
-        self,
-        reference_signal: np.ndarray,
-        recorded_signal: np.ndarray,
-        delay_samples: float,
-    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Align recorded_signal to reference_signal by shifting by delay_samples.
-
-        Returns:
-            (time_axis, ref_aligned, rec_aligned) for waveform overlay plotting.
-        """
-        int_delay = int(round(delay_samples))
-        n_ref = len(reference_signal)
-        n_rec = len(recorded_signal)
-
-        # Common length
-        total_len = max(n_ref, n_rec + max(0, -int_delay))
-        time_axis = np.arange(total_len) / self.sample_rate
-
-        ref_aligned = np.zeros(total_len, dtype=np.float32)
-        ref_aligned[:n_ref] = reference_signal
-
-        rec_aligned = np.zeros(total_len, dtype=np.float32)
-        if int_delay >= 0:
-            if int_delay < total_len:
-                available = min(n_rec, total_len - int_delay)
-                rec_aligned[int_delay:int_delay + available] = recorded_signal[:available]
-        else:
-            # rec is ahead
-            offset = -int_delay
-            if offset < n_rec:
-                available = min(n_rec - offset, total_len)
-                rec_aligned[:available] = recorded_signal[offset:offset + available]
-
-        return time_axis, ref_aligned, rec_aligned
