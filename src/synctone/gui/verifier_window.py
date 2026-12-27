@@ -10,6 +10,7 @@ from PySide6.QtGui import QKeyEvent
 
 from synctone.core.av_analysis import AvOffsetResult
 from synctone.core.verifier_audio import SyncAudioPlayer
+from synctone.core.app_logger import get_logger
 from synctone.gui.game_capture import GameCaptureTargetWindow, _D3D11Presenter  # noqa: F401
 from synctone.gui.settings_store import AUTO_SCENE_CONSENT_KEY
 from synctone.gui.styles import VERIFIER_DIALOG_QSS
@@ -35,12 +36,16 @@ class SyncVerifierWindow(AutoMeasureMixin, QDialog):
     ANALYSIS_BPM = 110
     AUTO_RECORD_SECONDS = 8
     AUTO_VIDEO_POLL_INTERVAL_MS = 250
-    AUTO_VIDEO_MAX_POLLS = 24       # up to 6.0 s waiting for OBS capture hook
-    AUTO_VIDEO_REFRESH_AT_POLL = 10 # nudge OBS source visibility at 2.5 s if still black
+    AUTO_VIDEO_MAX_POLLS = 48               # up to 12.0 s waiting for OBS first-time capture hook
+    AUTO_VIDEO_REFRESH_AT_POLLS = (10, 22)  # nudge OBS source visibility at 2.5 s and 5.5 s if still black
 
     # Thresholds for 3-tier AV offset verdict (based on 60 fps = 16.7 ms/frame)
     OFFSET_OK_MS = 17.0     # <= 17 ms (~1 frame): practically in sync
     OFFSET_MINOR_MS = 33.0  # <= 33 ms (~2 frames): minor offset
+    APPLY_HIDE_THRESHOLD_MS = 3.0    # hide noisy apply button when already within ±3 ms
+    AUTO_CALIBRATE_MAX_ROUNDS = 3    # max closed-loop passes (measure -> apply -> verify)
+    AUTO_CALIBRATE_CONVERGE_MS = 5.0 # stop early once |offset| <= 5 ms
+    AUTO_CALIBRATE_VERIFY_SECONDS = 6
 
     CONSENT_SETTINGS_KEY = AUTO_SCENE_CONSENT_KEY
 
@@ -79,6 +84,11 @@ class SyncVerifierWindow(AutoMeasureMixin, QDialog):
         self._auto_opened_game_capture: bool = False
         self._auto_capture_source: str = ""
         self._video_poll_count: int = 0
+        self._auto_calibrate_active: bool = False
+        self._auto_calibrate_round: int = 0
+        self._auto_initial_video_delay: Optional[int] = None
+        self._auto_best_candidate: Optional[tuple] = None
+        self._auto_calibrate_history: list[int] = []
         self._auto_record_timer = QTimer(self)
         self._auto_record_timer.setInterval(1000)
         self._auto_record_timer.timeout.connect(self._on_auto_record_tick)
@@ -506,6 +516,9 @@ class SyncVerifierWindow(AutoMeasureMixin, QDialog):
         self._pending_apply_is_video = False
         self.btn_apply_result.setVisible(False)
 
+        if abs_off <= self.APPLY_HIDE_THRESHOLD_MS:
+            return
+
         if delta != 0 and self.obs_client.is_connected and self.current_obs_video_source:
             try:
                 cur_vid = self.obs_client.get_render_delay(self.current_obs_video_source)
@@ -550,6 +563,34 @@ class SyncVerifierWindow(AutoMeasureMixin, QDialog):
 
     def _on_analysis_finished(self, result: AvOffsetResult) -> None:
         self._end_analysis()
+        if self._auto_calibrate_active:
+            done_info = self._handle_auto_calibrate_result(result)
+            if done_info is None:
+                return  # next calibration round has been scheduled
+            result, proposal = done_info
+            self.last_analysis_result = result
+            if proposal is not None:
+                initial, target, rounds_done, path_str, residual_ms = proposal
+                self.label_result_main.setStyleSheet("color: #ffd54f; font-weight: bold; font-size: 12px;")
+                self.label_result_main.setText(
+                    t("verifier_auto_proposal_main", initial=initial, target=target, diff=target - initial)
+                )
+                self.label_result_sub.setText(
+                    t(
+                        "verifier_auto_proposal_sub",
+                        rounds=rounds_done,
+                        path=path_str,
+                        residual=residual_ms,
+                    )
+                )
+                self._pending_apply_delta = int(target - initial)
+                self._pending_apply_is_video = True
+                self.btn_apply_result.setText(t("verifier_apply_result_btn", cur=initial, new=target))
+                self.btn_apply_result.setEnabled(True)
+                self.btn_apply_result.setVisible(True)
+                return
+            self._render_analysis_result(result)
+            return
         self.last_analysis_result = result
         self._render_analysis_result(result)
 
@@ -563,7 +604,10 @@ class SyncVerifierWindow(AutoMeasureMixin, QDialog):
         self.btn_apply_result.setEnabled(False)
 
     def _on_analysis_error(self, error_msg: str) -> None:
+        get_logger().error("analysis error: %s", error_msg)
         self._end_analysis()
+        if self._auto_calibrate_active:
+            self._rollback_auto_calibration()
         self._show_result_message(
             t("verifier_analyze_error_title"),
             t("verifier_analyze_error_msg", error=error_msg),

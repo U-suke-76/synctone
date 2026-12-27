@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
 )
 from PySide6.QtCore import Qt, qInstallMessageHandler, QtMsgType
+from synctone.core.app_logger import get_logger, get_log_path
 
 def _qt_message_handler(mode: QtMsgType, context, message: str) -> None:
     """Filter out benign internal Qt font size warnings."""
@@ -58,6 +59,7 @@ class MainWindow(MainWindowUIMixin, QMainWindow):
         self.setWindowTitle("SyncTone - OBS音声同期アシスタント")
         self.resize(1140, 950)
         self.setMinimumSize(980, 820)
+        get_logger().info("SyncTone started (log=%s)", get_log_path())
 
         # Settings
         self.settings = get_app_settings()
@@ -302,6 +304,7 @@ class MainWindow(MainWindowUIMixin, QMainWindow):
     def _toggle_obs_connection(self) -> None:
         if self.obs_client.is_connected:
             self.obs_client.disconnect()
+            get_logger().info("OBS disconnected")
             self._update_obs_ui_disconnected()
         else:
             host = self.obs_host_input.text().strip() or "localhost"
@@ -314,9 +317,11 @@ class MainWindow(MainWindowUIMixin, QMainWindow):
 
             try:
                 self.obs_client.connect()
+                get_logger().info("OBS connected: host=%s port=%d", host, port)
                 self._update_obs_ui_connected()
                 self._save_settings()
             except Exception as e:
+                get_logger().warning("OBS connect failed: host=%s port=%d error=%s", host, port, e)
                 self._update_obs_ui_disconnected()
                 QMessageBox.critical(
                     self,
@@ -562,6 +567,12 @@ class MainWindow(MainWindowUIMixin, QMainWindow):
         precise_ms = round(median_ms, 1)
         self._last_measured_delay_ms = precise_ms
         self.btn_apply_measured.setEnabled(True)
+        get_logger().info(
+            "audio measure finished: median=%.1fms runs=%s jitter=%.1fms",
+            precise_ms,
+            [round(r.delay_ms, 1) for r in multi.individual_results],
+            multi.jitter_ms,
+        )
 
         current_offset_ms = round(float(self.spin_offset.value()), 1)
         self._sync_apply_measured_button_text(current_offset_ms)
@@ -720,6 +731,7 @@ class MainWindow(MainWindowUIMixin, QMainWindow):
     def _apply_audio_offset(self, src: ObsAudioSource, target_int_ms: int) -> int:
         """Set the audio sync offset on OBS and refresh related UI. Returns the actual value."""
         actual_audio_ms = self.obs_client.set_sync_offset(src.name, target_int_ms)
+        get_logger().info("apply audio offset: source=%r target=%dms actual=%dms", src.name, target_int_ms, actual_audio_ms)
         src.sync_offset_ms = actual_audio_ms
         self._has_applied_measured = True
         self.current_offset_label.setText(t("current_obs_val", offset=actual_audio_ms))

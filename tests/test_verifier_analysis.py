@@ -287,3 +287,87 @@ def test_png_has_visible_content():
     lit.fill(QColor(16, 16, 22))
     lit.setPixelColor(32, 18, QColor(255, 255, 255))
     assert SyncVerifierWindow._png_has_visible_content(_to_png(lit))
+
+
+def test_closed_loop_auto_calibration_converges_and_rolls_back(qapp):
+    """Closed-loop auto-calibration iterates up to 3 passes until |offset| <= 5 ms, and rolls back on error."""
+    mock_obs = MagicMock(spec=ObsClient)
+    mock_obs.is_connected = True
+    mock_obs.get_record_status.return_value = False
+    mock_obs.get_input_kind.return_value = "game_capture"
+    mock_obs.prepare_measurement_scene.return_value = ("Main Scene", "game_capture")
+    mock_obs.get_sync_offset.return_value = 110
+    mock_obs.stop_record.return_value = "C:/tmp/dummy.mkv"
+
+    from synctone.obs.client import MEASUREMENT_GAME_SOURCE_NAME
+
+    # Track per-source render delays independently, just like real OBS
+    delays = {"ゲームキャプチャ": 0, MEASUREMENT_GAME_SOURCE_NAME: 0}
+    mock_obs.get_render_delay.side_effect = lambda name: delays[name]
+    def _set_delay(name, ms):
+        delays[name] = int(ms)
+        return int(ms)
+    mock_obs.set_render_delay.side_effect = _set_delay
+
+    vid_changes = []
+    win = SyncVerifierWindow(
+        obs_client=mock_obs,
+        current_obs_source="音声出力キャプチャ",
+        current_obs_video_source="ゲームキャプチャ",
+        on_video_delay_changed_cb=vid_changes.append,
+        dummy_mode=True,
+    )
+    try:
+        win.start_auto_measure()
+        assert win._auto_calibrate_active is True
+        assert win._auto_calibrate_round == 1
+        assert win._auto_initial_video_delay == 0
+
+        # Round 1: measured -55 ms -> updates BOTH original AND measurement capture sources to 55 ms
+        win._finish_auto_record()
+        mock_obs.cleanup_measurement_scene.assert_not_called()
+        win._on_analysis_finished(_result(-55.0))
+        assert delays["ゲームキャプチャ"] == 55
+        assert delays[MEASUREMENT_GAME_SOURCE_NAME] == 55
+        assert win._auto_calibrate_active is True
+        assert win._auto_calibrate_round == 2
+        mock_obs.cleanup_measurement_scene.assert_not_called()
+
+        # Round 2: OBS effective delay was ~1 frame short -> measured -16 ms -> updates BOTH to 71 ms
+        win._on_analysis_finished(_result(-16.0))
+        assert delays["ゲームキャプチャ"] == 71
+        assert delays[MEASUREMENT_GAME_SOURCE_NAME] == 71
+        assert win._auto_calibrate_active is True
+        assert win._auto_calibrate_round == 3
+        mock_obs.cleanup_measurement_scene.assert_not_called()
+
+        # Round 3: converged within ±5 ms -> restores OBS to initial 0 ms and PROPOSES 0 -> 71 ms
+        win._on_analysis_finished(_result(-1.0))
+        assert delays["ゲームキャプチャ"] == 0
+        assert delays[MEASUREMENT_GAME_SOURCE_NAME] == 0
+        assert win._auto_calibrate_active is False
+        assert not win.btn_apply_result.isHidden()
+        assert win.btn_apply_result.isEnabled()
+        assert "0 → 71 ms" in win.btn_apply_result.text()
+        assert "0 → 55 → 71 ms" in win.label_result_sub.text()
+        mock_obs.cleanup_measurement_scene.assert_called_once()
+
+        # User explicitly clicks Apply -> writes 71 ms to OBS
+        win.btn_apply_result.click()
+        assert delays["ゲームキャプチャ"] == 71
+        assert not win.btn_apply_result.isEnabled()
+
+        # Error mid-calibration rolls back BOTH sources to initial value (71) and cleans up scene
+        mock_obs.cleanup_measurement_scene.reset_mock()
+        win.start_auto_measure()
+        win._finish_auto_record()
+        win._on_analysis_finished(_result(-25.0))
+        assert delays["ゲームキャプチャ"] == 96
+        assert delays[MEASUREMENT_GAME_SOURCE_NAME] == 96
+        win._on_analysis_error("decode failed")
+        assert delays["ゲームキャプチャ"] == 71
+        assert delays[MEASUREMENT_GAME_SOURCE_NAME] == 71
+        assert win._auto_calibrate_active is False
+        mock_obs.cleanup_measurement_scene.assert_called_once()
+    finally:
+        win.close()

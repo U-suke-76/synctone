@@ -1,5 +1,6 @@
 import base64
 import logging
+import time
 from dataclasses import dataclass
 from typing import Any, Iterator, List, Optional, Tuple
 import obsws_python as obs
@@ -520,6 +521,14 @@ class ObsClient:
                 client.set_input_settings(active_name, settings, overlay=True)
             except Exception:
                 pass
+        from synctone.core.app_logger import get_logger
+        get_logger().info(
+            "measurement video source ready: name=%r kind=%r window=%r matched=%r",
+            active_name,
+            capture_kind,
+            settings.get("window"),
+            matched_win,
+        )
 
         # Hide the other capture source if it exists in the measurement scene
         if self.get_input_kind(other_name):
@@ -662,11 +671,24 @@ class ObsClient:
         except Exception:
             return None
 
-    def refresh_measurement_capture_source(self, source_name: str) -> None:
-        """Toggle visibility of a measurement capture source to nudge OBS game_capture to re-hook."""
+    def refresh_measurement_capture_source(
+        self, source_name: str, window_title: Optional[str] = None
+    ) -> None:
+        """Toggle visibility (with a short gap) and re-resolve window selector to nudge OBS to re-hook."""
         client = self._ensure_connected()
         try:
             self._ensure_scene_item(MEASUREMENT_SCENE_NAME, source_name, visible=False)
+            time.sleep(0.15)
+            if window_title:
+                matched_win = self._resolve_obs_window_selector(client, source_name, window_title)
+                if matched_win:
+                    from synctone.core.app_logger import get_logger
+                    get_logger().info(
+                        "refresh re-resolved window selector: source=%r matched=%r",
+                        source_name,
+                        matched_win,
+                    )
+                    client.set_input_settings(source_name, {"window": matched_win}, overlay=True)
             self._ensure_scene_item(MEASUREMENT_SCENE_NAME, source_name, visible=True)
         except Exception:
             pass
