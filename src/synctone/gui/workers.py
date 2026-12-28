@@ -1,31 +1,24 @@
-"""Background worker threads for audio measurement and test tone playback."""
+"""Background worker threads used by the SyncTone main window."""
 
 from typing import List, Optional
+
 import numpy as np
 import sounddevice as sd
 from PySide6.QtCore import QThread, Signal
 
-from synctone.core.chirp import (
-    ChirpAnalyzer,
-    DelayEstimateResult,
-    aggregate_measurements,
-)
 from synctone.core.audio_io import AudioEngine
+from synctone.core.chirp import ChirpAnalyzer, DelayEstimateResult, aggregate_measurements
 
 
 class TestToneWorker(QThread):
     """Worker thread to play a gentle test tone for volume checking."""
-
     def __init__(self, out_device_idx: Optional[int], amplitude: float = 0.5):
         super().__init__()
         self.out_device_idx = out_device_idx
         self.amplitude = amplitude
 
     def run(self):
-        for sr in AudioEngine.get_candidate_samplerates(
-            preferred=48000,
-            output_device_idx=self.out_device_idx,
-        ):
+        for sr in [48000, AudioEngine.get_device_default_samplerate(output_device_idx=self.out_device_idx, fallback=44100)]:
             try:
                 # 0.25 second gentle sine tone (880 Hz, A5) with smooth envelope
                 t = np.linspace(0, 0.25, int(sr * 0.25), endpoint=False)
@@ -40,7 +33,6 @@ class TestToneWorker(QThread):
 
 class MeasurementWorker(QThread):
     """Worker thread to run single or multi-run measurement and analysis."""
-
     step_progress = Signal(int, int)  # (current_step, total_steps)
     finished_measurement = Signal(object, object)  # (MultiMeasureResult, recorded_signal)
     error_occurred = Signal(str)
@@ -61,41 +53,55 @@ class MeasurementWorker(QThread):
         self.in_device_idx = in_device_idx
         self.total_runs = total_runs
 
+    def _record_once(self, engine: AudioEngine, ref_signal: np.ndarray) -> np.ndarray:
+        """Play the reference chirp and record the loopback signal."""
+        return engine.play_and_record(
+            playback_data=ref_signal,
+            output_device_idx=self.out_device_idx,
+            input_device_idx=self.in_device_idx,
+            record_extra_seconds=0.4,
+            level_callback=self.level_peak.emit,
+        )
+
     def run(self):
         try:
+            # Snapshot analyzer/engine state so GUI changes (e.g. volume) cannot race with worker
+            local_analyzer = ChirpAnalyzer(
+                sample_rate=self.analyzer.sample_rate,
+                f_start=self.analyzer.f_start,
+                f_end=self.analyzer.f_end,
+                duration=self.analyzer.duration,
+                pre_padding=self.analyzer.pre_padding,
+                post_padding=self.analyzer.post_padding,
+                amplitude=self.analyzer.amplitude,
+            )
+            local_engine = AudioEngine(sample_rate=self.audio_engine.sample_rate)
+
             results: List[DelayEstimateResult] = []
             recordeds: List[np.ndarray] = []
 
             for run_idx in range(self.total_runs):
+                if self.isInterruptionRequested():
+                    return
                 self.step_progress.emit(run_idx + 1, self.total_runs)
-                ref_sig = self.analyzer.reference_signal
                 try:
-                    recorded = self.audio_engine.play_and_record(
-                        playback_data=ref_sig,
-                        output_device_idx=self.out_device_idx,
-                        input_device_idx=self.in_device_idx,
-                        record_extra_seconds=0.4,
-                        level_callback=self.level_peak.emit,
-                    )
-                except Exception:
+                    recorded = self._record_once(local_engine, local_analyzer.reference_signal)
+                except sd.PortAudioError:
                     # Fallback to device native sample rate (e.g. 44100 Hz) if 48000 Hz fails
                     alt_sr = AudioEngine.get_device_default_samplerate(
                         output_device_idx=self.out_device_idx,
                         input_device_idx=self.in_device_idx,
                         fallback=44100,
                     )
-                    self.audio_engine.set_sample_rate(alt_sr)
-                    self.analyzer.set_sample_rate(alt_sr)
-                    ref_sig = self.analyzer.reference_signal
-                    recorded = self.audio_engine.play_and_record(
-                        playback_data=ref_sig,
-                        output_device_idx=self.out_device_idx,
-                        input_device_idx=self.in_device_idx,
-                        record_extra_seconds=0.4,
-                        level_callback=self.level_peak.emit,
-                    )
+                    if alt_sr == local_engine.sample_rate:
+                        raise
+                    local_engine.set_sample_rate(alt_sr)
+                    local_analyzer.set_sample_rate(alt_sr)
+                    recorded = self._record_once(local_engine, local_analyzer.reference_signal)
 
-                res = self.analyzer.estimate_delay(recorded_signal=recorded)
+                if self.isInterruptionRequested():
+                    return
+                res = local_analyzer.estimate_delay(recorded_signal=recorded)
                 results.append(res)
                 recordeds.append(recorded)
 
@@ -105,5 +111,27 @@ class MeasurementWorker(QThread):
             multi_result = aggregate_measurements(results)
             best_recorded = recordeds[multi_result.best_index]
             self.finished_measurement.emit(multi_result, best_recorded)
+        except Exception as e:
+            if not self.isInterruptionRequested():
+                self.error_occurred.emit(str(e))
+
+
+class RecordingAnalysisWorker(QThread):
+    """Worker thread to decode an OBS recording and estimate its audio/video offset."""
+    finished_analysis = Signal(object)  # AvOffsetResult
+    error_occurred = Signal(str)
+
+    def __init__(self, path: str, max_seconds: Optional[float] = 120.0, wrap_phase: float = 0.5):
+        super().__init__()
+        self.path = path
+        self.max_seconds = max_seconds
+        self.wrap_phase = wrap_phase
+
+    def run(self):
+        try:
+            from synctone.core.recording import analyze_recording  # lazy: pulls in PyAV
+            self.finished_analysis.emit(
+                analyze_recording(self.path, max_seconds=self.max_seconds, wrap_phase=self.wrap_phase)
+            )
         except Exception as e:
             self.error_occurred.emit(str(e))

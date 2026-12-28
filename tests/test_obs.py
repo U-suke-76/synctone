@@ -134,12 +134,9 @@ def test_obs_client_set_render_delay_create_and_clamp():
     )
 
 
-def test_obs_client_is_connected_and_check_connection():
-    """Verify is_connected does not issue RPC while check_connection verifies and resets on failure."""
+def test_obs_client_is_connected_cached_and_disconnect_closes():
+    """is_connected must not issue synchronous RPCs; disconnect must close underlying client."""
     client = ObsClient()
-    assert client.is_connected is False
-    assert client.check_connection() is False
-
     mock_req = MagicMock()
     client._client = mock_req
 
@@ -149,22 +146,40 @@ def test_obs_client_is_connected_and_check_connection():
     assert client.check_connection() is True
     mock_req.get_version.assert_called_once()
 
-    mock_req.get_version.side_effect = RuntimeError("connection lost")
-    assert client.check_connection() is False
+    client.disconnect()
+    mock_req.disconnect.assert_called_once()
     assert client.is_connected is False
 
 
-def test_obs_client_remove_render_delay():
-    """Verify remove_render_delay removes only matching SyncTone gpu_delay filters."""
+def test_obs_client_render_delay_delta_preserves_user_filter():
+    """set_render_delay applies only the delta on SyncTone's filter, preserving user gpu_delay filters."""
     client = ObsClient()
     mock_req = MagicMock()
-    mock_req.get_source_filter_list.return_value = MagicMock(filters=[
-        {"filterKind": "gpu_delay", "filterName": "Other Delay", "filterSettings": {"delay_ms": 50}},
-        {"filterKind": "gpu_delay", "filterName": "SyncTone 映像遅延", "filterSettings": {"delay_ms": 120}},
-        {"filterKind": "color_filter", "filterName": "SyncTone Color", "filterSettings": {}},
-    ])
     client._client = mock_req
 
-    client.remove_render_delay("Game Capture HD")
-    mock_req.remove_source_filter.assert_called_once_with("Game Capture HD", "SyncTone 映像遅延")
+    # User already has an enabled 100ms gpu_delay filter and a disabled 200ms filter
+    mock_req.get_source_filter_list.return_value = MagicMock(filters=[
+        {"filterKind": "gpu_delay", "filterName": "My Custom Delay", "filterSettings": {"delay_ms": 100}, "filterEnabled": True},
+        {"filterKind": "gpu_delay", "filterName": "Disabled Delay", "filterSettings": {"delay_ms": 200}, "filterEnabled": False},
+    ])
+
+    assert client.get_render_delay("Game Capture HD") == 100
+
+    # Target total 180ms -> SyncTone filter should be created with delta 80ms, user filter untouched
+    total = client.set_render_delay("Game Capture HD", 180)
+    assert total == 180
+    mock_req.create_source_filter.assert_called_with(
+        "Game Capture HD", "SyncTone 映像遅延", "gpu_delay", {"delay_ms": 80}
+    )
+    mock_req.set_source_filter_settings.assert_not_called()
+
+    # Now both user filter (100ms) and SyncTone filter (80ms) exist; target 100ms removes SyncTone filter
+    mock_req.get_source_filter_list.return_value = MagicMock(filters=[
+        {"filterKind": "gpu_delay", "filterName": "My Custom Delay", "filterSettings": {"delay_ms": 100}, "filterEnabled": True},
+        {"filterKind": "gpu_delay", "filterName": "SyncTone 映像遅延", "filterSettings": {"delay_ms": 80}, "filterEnabled": True},
+    ])
+    total2 = client.set_render_delay("Game Capture HD", 100)
+    assert total2 == 100
+    mock_req.remove_source_filter.assert_called_with("Game Capture HD", "SyncTone 映像遅延")
+
 

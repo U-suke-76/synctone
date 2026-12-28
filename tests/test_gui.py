@@ -325,7 +325,7 @@ def test_multilingual_switching(qapp):
     assert win.btn_apply_obs.text() == "📥 OBS Value (--)"
     assert win.plot_widget.align_checkbox.text() == "Alignment Preview (Shifted)"
     assert win.plot_widget.btn_zoom_view.text() == "🔍 Zoom View (Peak Alignment)"
-    assert win.combo_measure_mode.itemText(0).startswith("3 Measurements")
+    assert win.combo_measure_mode.itemText(0).startswith("3 Runs")
 
     # Switch to Korean (index 2)
     win.combo_language.setCurrentIndex(2)
@@ -377,6 +377,13 @@ def test_multilingual_switching(qapp):
     assert win.btn_apply_obs.text() == "📥 OBS現在値 (--)"
     assert win.plot_widget.align_checkbox.text() == "補正プレビュー (重ね合わせ)"
     assert win.plot_widget.btn_zoom_view.text() == "🔍 拡大表示 (山谷確認)"
+
+    # Verify all 5 language dictionaries share the exact same set of translation keys
+    from synctone.i18n import LANGUAGES, TRANSLATIONS
+    base_keys = set(TRANSLATIONS["ja"].keys())
+    for lang_code in LANGUAGES:
+        assert lang_code in TRANSLATIONS
+        assert set(TRANSLATIONS[lang_code].keys()) == base_keys
 
     win.close()
     win.deleteLater()
@@ -524,3 +531,52 @@ def test_input_level_meter(qapp):
         assert win.level_bar.value() == 0
     finally:
         win.close()
+
+
+def test_apply_measured_prompts_obs_when_diff(qapp, monkeypatch):
+    """Clicking 'apply measured' prompts to write to OBS when connected and value differs."""
+    from unittest.mock import MagicMock, patch
+    from PySide6.QtWidgets import QMessageBox
+    from synctone.gui.main_window import MainWindow
+    from synctone.obs.client import ObsAudioSource
+
+    win = MainWindow()
+    try:
+        mock_source = ObsAudioSource(name="デスクトップ音声", kind="wasapi_output_capture", sync_offset_ms=50)
+        win.obs_client._client = MagicMock()
+        monkeypatch.setattr(win.obs_client, "get_audio_sources", lambda: [mock_source])
+        monkeypatch.setattr(win.obs_client, "get_video_sources", lambda: [])
+        win._reload_obs_sources()
+
+        win._last_measured_delay_ms = 111.4
+        win.btn_apply_measured.setEnabled(True)
+
+        # 1. User declines -> graph/spinbox updated, OBS stays untouched
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No) as mock_q, \
+             patch.object(win.obs_client, "set_sync_offset", return_value=111) as mock_set:
+            win.btn_apply_measured.click()
+            assert win.spin_offset.value() == 111.4
+            mock_q.assert_called_once()
+            mock_set.assert_not_called()
+            assert mock_source.sync_offset_ms == 50
+
+        # 2. User accepts -> OBS updated to rounded integer (111 ms) and UI refreshed
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes) as mock_q, \
+             patch.object(win.obs_client, "set_sync_offset", return_value=111) as mock_set:
+            win.btn_apply_measured.click()
+            mock_q.assert_called_once()
+            mock_set.assert_called_once_with("デスクトップ音声", 111)
+            assert mock_source.sync_offset_ms == 111
+            assert "111 ms" in win.current_offset_label.text()
+            assert "111 ms" in win.btn_apply_obs.text()
+
+        # 3. Already matching OBS (111 ms) -> no dialog shown
+        with patch.object(QMessageBox, "question") as mock_q, \
+             patch.object(win.obs_client, "set_sync_offset") as mock_set:
+            win.btn_apply_measured.click()
+            mock_q.assert_not_called()
+            mock_set.assert_not_called()
+    finally:
+        win.close()
+        win.deleteLater()
+        qapp.processEvents()
