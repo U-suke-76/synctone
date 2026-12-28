@@ -600,7 +600,7 @@ class MainWindow(MainWindowUIMixin, QMainWindow):
 
     # --- Manual Adjustment ---
     def _apply_measured_to_adjustment(self) -> None:
-        """Apply the last measured delay into manual spinbox."""
+        """Apply the last measured delay into manual spinbox, and prompt to apply to OBS if out of sync."""
         if self._last_measured_delay_ms <= 0.0:
             return
         self._has_applied_measured = True
@@ -608,6 +608,43 @@ class MainWindow(MainWindowUIMixin, QMainWindow):
         self.btn_apply_measured.setText(t("btn_applied_measured", delay=self._last_measured_delay_ms))
         self.status_bar.showMessage(t("status_applied_adj", delay=self._last_measured_delay_ms))
         self._update_obs_diff_display()
+        self._prompt_apply_to_obs_if_diff(self._last_measured_delay_ms)
+
+    def _prompt_apply_to_obs_if_diff(self, measured_ms: float) -> None:
+        """Prompt to apply the measured offset to OBS when connected and the source offset differs."""
+        if not self.obs_client.is_connected:
+            return
+        src = self._selected_obs_audio_source()
+        if src is None:
+            return
+        target_int_ms = int(round(measured_ms))
+        if target_int_ms == src.sync_offset_ms:
+            return
+
+        diff = target_int_ms - src.sync_offset_ms
+        diff_str = f"+{diff} ms" if diff > 0 else f"{diff} ms"
+        confirm = QMessageBox.question(
+            self,
+            t("dialog_confirm_apply_title"),
+            t(
+                "dialog_prompt_apply_after_graph_msg",
+                measured=measured_ms,
+                name=src.name,
+                current=src.sync_offset_ms,
+                target=target_int_ms,
+                diff=diff_str,
+            ),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if confirm != QMessageBox.StandardButton.Yes:
+            return
+
+        try:
+            actual_audio_ms = self._apply_audio_offset(src, target_int_ms)
+            self.status_bar.showMessage(t("status_applied_obs", name=src.name, offset=actual_audio_ms))
+        except Exception as e:
+            QMessageBox.critical(self, t("dialog_apply_error_title"), t("dialog_apply_error_msg", error=str(e)))
 
     def _apply_obs_to_adjustment(self) -> None:
         """Apply current OBS offset to manual adjustment to preview current OBS alignment."""
@@ -734,6 +771,10 @@ class MainWindow(MainWindowUIMixin, QMainWindow):
         get_logger().info("apply audio offset: source=%r target=%dms actual=%dms", src.name, target_int_ms, actual_audio_ms)
         src.sync_offset_ms = actual_audio_ms
         self._has_applied_measured = True
+        if isinstance(actual_audio_ms, int):
+            self._latest_obs_offset = actual_audio_ms
+            self.btn_apply_obs.setText(t("btn_apply_obs", offset=actual_audio_ms))
+            self.btn_apply_obs.setEnabled(True)
         self.current_offset_label.setText(t("current_obs_val", offset=actual_audio_ms))
         self._refresh_selected_audio_label(src)
         self._update_obs_diff_display()
