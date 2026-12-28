@@ -9,10 +9,14 @@ This project adheres to [Semantic Versioning](https://semver.org/).
 
 ---
 
-## [Unreleased]
+## [1.2.0] - 2026-12-29
 
 ### Added
-- **Automated OBS Recording AV Sync Analysis (`📐 Recording Analysis (Timecode)` / `📂 Analyze recording...`)**: Added a timecode sweeping-bar mode driven by the audio clock phase and PyAV-based recording analysis (`mp4` / `mkv` / `mov` / `flv` / `ts`) that measures video-vs-audio offset with sub-frame (~1–2 ms) precision. Displays a 3-tier verdict (`<= 8 ms` OK / `<= 17 ms` minor / `> 17 ms` large) and offers one-click correction of the OBS video source's Render Delay filter without disturbing the microphone-calibrated audio sync offset.
+- **Closed-Loop Auto-Record Calibration (`⏺ Auto-Record & Measure`)**: Automatically creates a temporary OBS measurement scene (`SyncTone 測定用`), records and analyzes up to 3 verification passes to converge Render Delay without hardcoded offsets, restores your starting OBS setting on finish/error/cancel, and proposes the recommended value for explicit one-click apply.
+- **Automated OBS Recording AV Sync Analysis (`📐 Recording Analysis (Timecode)` / `📂 Analyze file...`)**: Added a timecode sweeping-bar mode driven by the audio clock phase and PyAV-based recording analysis (`mp4` / `mkv` / `mov` / `flv` / `ts`) that measures video-vs-audio offset with sub-frame (~1–2 ms) precision. Displays a 3-tier verdict (`<= 8 ms` OK / `<= 17 ms` minor / `> 17 ms` large) and offers one-click correction of the OBS video source's Render Delay filter without disturbing the microphone-calibrated audio sync offset.
+- **OBS Apply Confirmation After Loading Measured Result**: Clicking `⚡ Apply Measured` now prompts to apply the offset to OBS when connected and the current OBS value differs, while keeping the value untouched if declined.
+- **Rotating Local Diagnostics Log**: Added a rotating UTF-8 log (`%LOCALAPPDATA%\SyncTone\synctone.log`, 1 MB × 2 backups) recording startup, OBS connect/disconnect (without passwords), audio measurement results, offset applies, and AV auto-calibration rounds.
+- **5-Language READMEs & Logo Banners**: Added Traditional Chinese (`README.zh-TW.md`) and Simplified Chinese (`README.zh-CN.md`) READMEs, 5 localized logo banners in `assets/`, and synced UI labels across all 5 languages.
 - **Dedicated Direct3D 11 Window for OBS Game Capture (`🎮 Open Game Capture Window`)**: Added a top-level Direct3D 11 target window that automatically selects the primary high-VRAM GPU adapter so OBS "Game Capture" sources can hook and calibrate render delay directly in default shared-texture mode alongside "Window Capture".
 - **Live Microphone Input Level Meter (`🎤 Input Level`)**: Added an always-on, real-time input level meter (dB scale, green / yellow for low input / red with a clipping warning) to the Audio Devices panel so you can check the mic level before measuring. It restarts automatically when the recording device changes and fails silently (`N/A`) if the microphone cannot be opened.
 - **Live Level Display During Measurement**: The meter keeps moving while a measurement is running, fed directly by the measurement stream itself (`AudioEngine.play_and_record(level_callback=...)`), so no second stream competes for the microphone.
