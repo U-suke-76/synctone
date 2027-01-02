@@ -9,6 +9,15 @@ This project adheres to [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [1.2.1] - 2027-01-02
+
+### Changed
+- **Improved visual distinction between dropdowns and text inputs**: Separated `QComboBox` styling from `QLineEdit` with a distinct background/border, a dedicated right-side drop-down button area, and crisp anti-aliased chevron arrows (with enabled/disabled states).
+
+### Fixed
+- **Fixed audio sync offset applying in the wrong (`+`) direction when selecting microphone/input sources**: When an OBS input source (such as `wasapi_input_capture` / microphone) is selected as the target, SyncTone now automatically applies a negative offset (`-ms`, clamped to OBS's `-950`..`20000` ms range) to pull the microphone earlier, while continuing to apply positive offsets (`+ms`) to output/backing-track sources (Desktop Audio, Application Audio Capture, etc.).
+- **Fixed diff display, OBS fetch preview, and linked video delay for input sources**: Updated the OBS difference indicator and `📥 Fetch from OBS` waveform preview to handle negative offsets on input sources properly, and prevented unnecessary positive Render Delay from being applied to linked video sources when compensating on the microphone side.
+
 ## [1.2.0] - 2026-12-29
 
 ### Added

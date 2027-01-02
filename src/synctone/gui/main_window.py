@@ -39,15 +39,18 @@ from synctone.gui.audio_devices import (
 )
 from synctone.gui.main_window_ui import MainWindowUIMixin
 from synctone.gui.obs_helpers import (
+    compute_obs_target_offset as _compute_obs_target_offset,
     format_obs_audio_label as _format_obs_audio_label,
     format_obs_video_label as _format_obs_video_label,
+    is_input_obs_source as _is_input_obs_source,
     is_recommended_obs_source as _is_recommended_obs_source,
+    obs_offset_to_preview_ms as _obs_offset_to_preview_ms,
     set_combo_item_label as _set_combo_item_label,
 )
 from synctone.gui.settings_store import get_app_settings
 from synctone.gui.verifier_window import SyncVerifierWindow
 from synctone.gui.workers import MeasurementWorker, TestToneWorker  # noqa: F401 (re-exported)
-from synctone.gui.styles import DARK_THEME_QSS, level_bar_style
+from synctone.gui.styles import DARK_THEME_QSS, build_dark_theme_qss, level_bar_style
 from synctone.i18n import t, LANGUAGES, I18nManager
 
 
@@ -89,7 +92,7 @@ class MainWindow(MainWindowUIMixin, QMainWindow):
 
     def _apply_dark_theme(self) -> None:
         """Apply a sleek, modern dark theme stylesheet."""
-        self.setStyleSheet(DARK_THEME_QSS)
+        self.setStyleSheet(build_dark_theme_qss())
 
     def _on_language_changed(self, index: int) -> None:
         """Handle language selection change from header dropdown."""
@@ -454,7 +457,7 @@ class MainWindow(MainWindowUIMixin, QMainWindow):
             self.btn_apply_obs.setEnabled(True)
 
             # Automatically reflect to manual adjustment spinbox so user immediately sees waveform shift!
-            self.spin_offset.setValue(float(latest_offset))
+            self.spin_offset.setValue(_obs_offset_to_preview_ms(latest_offset, src))
 
             self._update_obs_diff_display()
             self.status_bar.showMessage(t("status_fetched_obs", name=src.name, offset=latest_offset))
@@ -475,14 +478,15 @@ class MainWindow(MainWindowUIMixin, QMainWindow):
         spin_ms = round(float(self.spin_offset.value()), 1)
         # If the spinbox is still at 0.0ms before the user applies a measurement, compare against the
         # measured delay so we never show a misleading "-126.0 ms" diff against raw 0.0ms.
-        target_ms = (
+        raw_target_ms = (
             self._last_measured_delay_ms
             if (spin_ms == 0.0 and self._last_measured_delay_ms > 0.0 and not self._has_applied_measured)
             else spin_ms
         )
+        target_ms = _compute_obs_target_offset(raw_target_ms, src)
         diff = target_ms - current_ms
 
-        if self._last_measured_delay_ms > 0.0 or target_ms > 0.0:
+        if self._last_measured_delay_ms > 0.0 or raw_target_ms > 0.0:
             if abs(diff) < 0.05:
                 self.diff_offset_label.setText(t("diff_matched"))
                 self.diff_offset_label.setStyleSheet("color: #00e676; font-size: 11px; font-weight: bold;")
@@ -617,7 +621,7 @@ class MainWindow(MainWindowUIMixin, QMainWindow):
         src = self._selected_obs_audio_source()
         if src is None:
             return
-        target_int_ms = int(round(measured_ms))
+        target_int_ms = int(round(_compute_obs_target_offset(measured_ms, src)))
         if target_int_ms == src.sync_offset_ms:
             return
 
@@ -650,9 +654,9 @@ class MainWindow(MainWindowUIMixin, QMainWindow):
         """Apply current OBS offset to manual adjustment to preview current OBS alignment."""
         if self._latest_obs_offset is None:
             return
-        self.spin_offset.setValue(float(self._latest_obs_offset))
-        self._update_obs_diff_display()
         src = self._selected_obs_audio_source()
+        self.spin_offset.setValue(_obs_offset_to_preview_ms(self._latest_obs_offset, src))
+        self._update_obs_diff_display()
         src_name = src.name if src is not None else ""
         self.status_bar.showMessage(t("status_fetched_obs", name=src_name, offset=self._latest_obs_offset))
 
@@ -707,9 +711,10 @@ class MainWindow(MainWindowUIMixin, QMainWindow):
         if src is None:
             return
 
-        target_offset_ms = round(self.spin_offset.value(), 1)
-        # Round to integer for OBS Studio compatibility
-        target_int_ms = int(round(target_offset_ms))
+        raw_offset_ms = round(self.spin_offset.value(), 1)
+        # Round to integer for OBS Studio compatibility (negative for mic/input, positive for output/backing)
+        target_int_ms = int(round(_compute_obs_target_offset(raw_offset_ms, src)))
+        video_target_int_ms = 0 if _is_input_obs_source(src) else int(round(raw_offset_ms))
         video_src = self._selected_obs_video_source() if self.check_sync_video.isChecked() else None
 
         if not self._confirm_apply_to_obs(src, video_src, target_int_ms):
@@ -718,7 +723,7 @@ class MainWindow(MainWindowUIMixin, QMainWindow):
         try:
             actual_audio_ms = self._apply_audio_offset(src, target_int_ms)
             if video_src:
-                actual_vid_ms = self._apply_video_delay(video_src, target_int_ms)
+                actual_vid_ms = self._apply_video_delay(video_src, video_target_int_ms)
                 self._notify_applied_with_video(src.name, actual_audio_ms, video_src.name, actual_vid_ms)
             else:
                 QMessageBox.information(
@@ -735,8 +740,9 @@ class MainWindow(MainWindowUIMixin, QMainWindow):
     ) -> bool:
         """Ask the user to confirm applying offsets to OBS. Returns True if confirmed."""
         if video_src:
-            video_target_ms = min(MAX_RENDER_DELAY_MS, target_int_ms)
-            limit_note = f"\n{t('warn_render_delay_limit')}" if target_int_ms > MAX_RENDER_DELAY_MS else ""
+            raw_video_ms = 0 if _is_input_obs_source(src) else abs(target_int_ms)
+            video_target_ms = min(MAX_RENDER_DELAY_MS, raw_video_ms)
+            limit_note = f"\n{t('warn_render_delay_limit')}" if raw_video_ms > MAX_RENDER_DELAY_MS else ""
             confirm_msg = t(
                 "dialog_confirm_apply_with_video_msg",
                 audio_name=src.name,

@@ -580,3 +580,62 @@ def test_apply_measured_prompts_obs_when_diff(qapp, monkeypatch):
         win.close()
         win.deleteLater()
         qapp.processEvents()
+
+
+def test_obs_sync_offset_sign_by_source_kind(qapp, monkeypatch):
+    """Input (mic) sources receive negative offsets; output (backing) sources receive positive offsets."""
+    from unittest.mock import MagicMock, patch
+    from PySide6.QtWidgets import QMessageBox
+    from synctone.gui.main_window import MainWindow
+    from synctone.obs.client import ObsAudioSource
+
+    win = MainWindow()
+    try:
+        mic_source = ObsAudioSource(name="マイク", kind="wasapi_input_capture", sync_offset_ms=112)
+        fx_source = ObsAudioSource(name="FireFoxキャプチャ", kind="wasapi_process_output_capture", sync_offset_ms=0)
+        win.obs_client._client = MagicMock()
+        monkeypatch.setattr(win.obs_client, "get_audio_sources", lambda: [mic_source, fx_source])
+        monkeypatch.setattr(win.obs_client, "get_video_sources", lambda: [])
+        win._reload_obs_sources()
+
+        # Select microphone source explicitly
+        win.combo_obs_source.setCurrentIndex(0)
+        win._last_measured_delay_ms = 112.2
+        win._has_applied_measured = False
+        win._update_obs_diff_display()
+
+        # Current OBS offset (+112) vs target (-112.2) must NOT report matched
+        assert "完全一致中" not in win.diff_offset_label.text()
+        assert "-224.2 ms" in win.diff_offset_label.text()
+
+        # Applying 112.2 ms to mic writes -112 ms to OBS
+        win.spin_offset.setValue(112.2)
+        with patch.object(win.obs_client, "set_sync_offset", return_value=-112) as mock_set, \
+             patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes), \
+             patch.object(QMessageBox, "information"):
+            win._apply_offset_to_obs()
+            mock_set.assert_called_once_with("マイク", -112)
+
+        assert mic_source.sync_offset_ms == -112
+        # OBS stores integer ms (-112), while spinbox is still 112.2 -> diff is -0.2 ms
+        assert "-0.2 ms" in win.diff_offset_label.text()
+
+        # Fetching -112 ms from OBS on mic populates preview spinbox with +112.0 ms
+        win.spin_offset.setValue(0.0)
+        with patch.object(win.obs_client, "get_sync_offset", return_value=-112):
+            win._fetch_current_obs_offset()
+        assert win.spin_offset.value() == pytest.approx(112.0, abs=1e-5)
+        assert "完全一致中" in win.diff_offset_label.text()
+
+        # Switching to output capture source (FireFoxキャプチャ) writes +112 ms to OBS
+        win.combo_obs_source.setCurrentIndex(1)
+        win.spin_offset.setValue(112.2)
+        with patch.object(win.obs_client, "set_sync_offset", return_value=112) as mock_set, \
+             patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes), \
+             patch.object(QMessageBox, "information"):
+            win._apply_offset_to_obs()
+            mock_set.assert_called_once_with("FireFoxキャプチャ", 112)
+    finally:
+        win.close()
+        win.deleteLater()
+        qapp.processEvents()

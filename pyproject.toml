@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "synctone"
-version = "1.2.0"
+version = "1.2.1"
 description = "Open-source audio synchronization assistant tool for OBS Studio"
 
 authors = [{ name = "SyncTone Team" }]

@@ -11,6 +11,8 @@ logging.getLogger("obsws_python.reqs").setLevel(logging.CRITICAL)
 
 DEFAULT_RENDER_DELAY_FILTER_NAME = "SyncTone 映像遅延"
 MAX_RENDER_DELAY_MS = 500
+MIN_SYNC_OFFSET_MS = -950
+MAX_SYNC_OFFSET_MS = 20000
 MEASUREMENT_SCENE_NAME = "SyncTone 測定用"
 MEASUREMENT_WINDOW_SOURCE_NAME = "SyncTone キャプチャ (Window)"
 MEASUREMENT_GAME_SOURCE_NAME = "SyncTone キャプチャ (Game)"
@@ -199,14 +201,14 @@ class ObsClient:
 
         Args:
             source_name: Name of the input source in OBS.
-            offset_ms: Delay in milliseconds (must be >= 0 in OBS).
+            offset_ms: Delay in milliseconds (clamped to OBS range -950..20000 ms).
 
         Returns:
             The rounded integer offset applied in OBS.
         """
         client = self._ensure_connected()
 
-        target_int = int(round(max(0.0, float(offset_ms))))
+        target_int = int(round(max(MIN_SYNC_OFFSET_MS, min(MAX_SYNC_OFFSET_MS, float(offset_ms)))))
         try:
             client.set_input_audio_sync_offset(source_name, target_int)
             return target_int

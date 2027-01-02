@@ -46,18 +46,26 @@ def test_obs_client_get_sources_mocked():
 
 
 def test_obs_client_set_offset_clamping():
-    """Verify offset is clamped to >= 0 when setting."""
+    """Verify offset supports negative values and clamps to OBS range (-950..20000 ms)."""
     client = ObsClient()
     mock_req = MagicMock()
     mock_req.get_version.return_value = MagicMock()
     client._client = mock_req
 
-    client.set_sync_offset("Desktop Audio", -30)
-    # Should clamp to 0
-    mock_req.set_input_audio_sync_offset.assert_called_with("Desktop Audio", 0)
+    # Negative offsets are valid in OBS (used to pull microphone sources earlier)
+    assert client.set_sync_offset("Mic/Aux", -30) == -30
+    mock_req.set_input_audio_sync_offset.assert_called_with("Mic/Aux", -30)
 
-    client.set_sync_offset("Desktop Audio", 125.7)
-    # Should round 125.7 to 126 for integer OBS sync offset requirement
+    # Clamp below -950 ms
+    assert client.set_sync_offset("Mic/Aux", -1200) == -950
+    mock_req.set_input_audio_sync_offset.assert_called_with("Mic/Aux", -950)
+
+    # Clamp above 20000 ms
+    assert client.set_sync_offset("Desktop Audio", 25000) == 20000
+    mock_req.set_input_audio_sync_offset.assert_called_with("Desktop Audio", 20000)
+
+    # Round float to nearest integer
+    assert client.set_sync_offset("Desktop Audio", 125.7) == 126
     mock_req.set_input_audio_sync_offset.assert_called_with("Desktop Audio", 126)
 
 
